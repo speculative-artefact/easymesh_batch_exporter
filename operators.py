@@ -1712,7 +1712,14 @@ def _corner_keys(mesh):
     return face_indices * len(mesh.vertices) + vertex_indices
 
 
-def transform_mesh_data(mesh, matrix):
+def _read_corner_normals(mesh):
+    """Return the mesh's corner normals as an (n, 3) float32 array."""
+    normals = np.empty(len(mesh.loops) * 3, dtype=np.float32)
+    mesh.corner_normals.foreach_get("vector", normals)
+    return normals.reshape(-1, 3)
+
+
+def transform_mesh_data(mesh, matrix, custom_normals=None):
     """Transform a mesh's vertices, shape keys and custom normals by ``matrix``.
 
     ``Mesh.transform`` leaves the face winding alone, so a mirroring matrix
@@ -1727,15 +1734,24 @@ def transform_mesh_data(mesh, matrix):
     Args:
         mesh (bpy.types.Mesh): The mesh to transform.
         matrix (mathutils.Matrix): 4x4 transform matrix.
+        custom_normals (numpy.ndarray): Optional (n, 3) corner normals to
+            write after the transform instead of transforming the current
+            ones, in the corner order the mesh has after the transform. Used
+            to restore saved normals exactly when undoing a transform.
     """
     mat3 = matrix.to_3x3()
     flip = mat3.determinant() < 0.0
 
-    custom_normals = None
+    if custom_normals is not None:
+        mesh.transform(matrix, shape_keys=True)
+        if flip:
+            mesh.flip_normals()
+        mesh.normals_split_custom_set(custom_normals)
+        mesh.update()
+        return
+
     if mesh.has_custom_normals and len(mesh.loops) > 0:
-        custom_normals = np.empty(len(mesh.loops) * 3, dtype=np.float32)
-        mesh.corner_normals.foreach_get("vector", custom_normals)
-        custom_normals = custom_normals.reshape(-1, 3)
+        custom_normals = _read_corner_normals(mesh)
         normal_matrix = np.array(mat3.inverted_safe().transposed(), dtype=np.float32)
         custom_normals = custom_normals @ normal_matrix.T
         lengths = np.linalg.norm(custom_normals, axis=1, keepdims=True)
@@ -1904,6 +1920,9 @@ def baked_fbx_export_space(objects, axis_forward, axis_up, export_scale):
         .values()
     )
 
+    # (mesh, original custom normals or None) for each mesh baked so far.
+    # Restoring the saved normals, rather than transforming the baked ones
+    # back, stops repeated exports (one per LOD) drifting them.
     baked_meshes = []
     try:
         for obj, parent_inverse, basis in saved:
@@ -1911,12 +1930,17 @@ def baked_fbx_export_space(objects, axis_forward, axis_up, export_scale):
             obj.matrix_parent_inverse = Matrix.Identity(4)
             obj.matrix_basis = m_bake @ local @ m_bake_inv
         for mesh in meshes:
+            original_normals = (
+                _read_corner_normals(mesh)
+                if mesh.has_custom_normals and len(mesh.loops) > 0
+                else None
+            )
             transform_mesh_data(mesh, m_bake)
-            baked_meshes.append(mesh)
+            baked_meshes.append((mesh, original_normals))
         yield
     finally:
-        for mesh in baked_meshes:
-            transform_mesh_data(mesh, m_bake_inv)
+        for mesh, original_normals in baked_meshes:
+            transform_mesh_data(mesh, m_bake_inv, custom_normals=original_normals)
         for obj, parent_inverse, basis in saved:
             obj.matrix_parent_inverse = parent_inverse
             obj.matrix_basis = basis
