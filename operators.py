@@ -6,7 +6,6 @@ texture compression, and cleanup of temporary objects.
 """
 
 import bpy
-import bmesh
 import os
 import shutil
 import time
@@ -20,30 +19,13 @@ from datetime import datetime
 from mathutils import Matrix
 from bpy_extras.io_utils import axis_conversion
 from typing import Optional, Tuple, List, Iterator, Any
-from bpy.types import Operator, Object, Mesh, Context
+from bpy.types import Operator, Object, Context
 from bpy.props import StringProperty
 from . import export_indicators
 from . import builtin_presets
 
 
 # --- Constants ---
-EXPORT_TIME_PROP = "mesh_export_timestamp"
-EXPORT_STATUS_PROP = "mesh_export_status"
-
-# Memory management thresholds
-# These values are based on typical workstation memory (16-32GB) and
-# observed performance characteristics during mesh processing operations.
-# At 500K+ polygons, memory fragmentation becomes noticeable.
-# At 1M+ polygons, aggressive GC prevents out-of-memory errors.
-LARGE_MESH_THRESHOLD = 500000  # 500K polygons - trigger basic optimisation
-VERY_LARGE_MESH_THRESHOLD = 1000000  # 1M polygons - trigger aggressive GC
-
-# Cache and interval constants
-CACHE_UPDATE_INTERVAL = (
-    10.0  # Seconds between cache refreshes (balances performance vs freshness)
-)
-DEFAULT_GC_INTERVAL = 5.0  # Default minimum seconds between GC calls (prevents stutter)
-
 # Unit conversion constants
 METERS_TO_CENTIMETERS = (
     100.0  # Conversion factor from metres (Blender default) to centimetres
@@ -145,29 +127,6 @@ class ExportFormatError(MeshExportError):
 
 
 @contextlib.contextmanager
-def temporary_mesh(
-    mesh_data: Optional[Mesh], name: str = "temp_mesh"
-) -> Iterator[Optional[Mesh]]:
-    """Context manager for temporary mesh data that ensures cleanup.
-
-    Args:
-        mesh_data: The mesh data to manage
-        name: Name identifier for diagnostics
-
-    Yields:
-        The mesh data object
-    """
-    try:
-        yield mesh_data
-    finally:
-        if mesh_data:
-            try:
-                bpy.data.meshes.remove(mesh_data)
-            except (ReferenceError, RuntimeError):
-                pass
-
-
-@contextlib.contextmanager
 def temporary_object(
     obj: Optional[Object], name: Optional[str] = None
 ) -> Iterator[Optional[Object]]:
@@ -207,106 +166,8 @@ def temporary_image_file(filepath: str) -> Iterator[str]:
                 pass
 
 
-# --- Memory Management Utilities ---
-
-
-class MemoryManager:
-    """Centralised memory management to avoid excessive gc.collect() calls."""
-
-    _last_gc_time: float = 0
-    _gc_interval: float = (
-        DEFAULT_GC_INTERVAL  # Minimum seconds between gc.collect() calls
-    )
-    _pending_cleanup: bool = False
-    _adaptive_mode: bool = True  # Whether to adjust interval based on mesh size
-
-    @classmethod
-    def set_gc_interval(cls, interval: float) -> None:
-        """Set the minimum garbage collection interval.
-
-        Args:
-            interval: Minimum seconds between GC calls (must be positive)
-        """
-        if interval > 0:
-            cls._gc_interval = interval
-        else:
-            pass
-
-    @classmethod
-    def set_adaptive_mode(cls, enabled: bool) -> None:
-        """Enable or disable adaptive GC interval based on mesh size.
-
-        Args:
-            enabled: Whether to enable adaptive mode
-        """
-        cls._adaptive_mode = enabled
-
-    @classmethod
-    def request_cleanup(cls, force: bool = False, poly_count: int = 0) -> None:
-        """Request garbage collection, but throttle to avoid performance issues.
-
-        Args:
-            force: If True, bypass throttling and force immediate collection
-            poly_count: Number of polygons being processed (for adaptive mode)
-        """
-        current_time = time.time()
-
-        # Adaptive interval based on mesh size
-        effective_interval = cls._gc_interval
-        if cls._adaptive_mode and poly_count > 0:
-            if poly_count > VERY_LARGE_MESH_THRESHOLD:  # 1M+ polygons
-                effective_interval = max(
-                    2.0, cls._gc_interval * 0.5
-                )  # More frequent GC
-            elif poly_count > LARGE_MESH_THRESHOLD:  # 500K+ polygons
-                effective_interval = max(3.0, cls._gc_interval * 0.75)
-
-        if force or (current_time - cls._last_gc_time) >= effective_interval:
-            import gc
-
-            gc.collect()
-            cls._last_gc_time = current_time
-            cls._pending_cleanup = False
-        else:
-            cls._pending_cleanup = True
-
-    @classmethod
-    def cleanup_if_pending(cls) -> None:
-        """Perform cleanup if it was previously deferred."""
-        if cls._pending_cleanup:
-            cls.request_cleanup(force=True)
-
-
 class MeshOperations:
     """Common mesh operations to reduce code duplication."""
-
-    @staticmethod
-    def update_mesh_data(
-        obj: Optional[Object], with_memory_cleanup: bool = False
-    ) -> None:
-        """Update mesh data and optionally trigger memory cleanup for large meshes.
-
-        Args:
-            obj: The object whose mesh data to update
-            with_memory_cleanup: Whether to trigger garbage collection for large meshes
-        """
-        if not obj or not obj.data:
-            return
-
-        obj.data.update()
-
-        if with_memory_cleanup:
-            poly_count = len(obj.data.polygons) if hasattr(obj.data, "polygons") else 0
-            if poly_count > LARGE_MESH_THRESHOLD:
-                MemoryManager.request_cleanup(poly_count=poly_count)
-
-    @staticmethod
-    def update_view_layer() -> None:
-        """Update view layer with error handling."""
-        try:
-            bpy.context.view_layer.update()
-        except (AttributeError, RuntimeError):
-            pass
 
     @staticmethod
     def safe_operator_call(
@@ -330,7 +191,7 @@ class MeshOperations:
 
             result = operator_func(**kwargs)
             return (True, result)
-        except (AttributeError, RuntimeError, TypeError) as e:
+        except (AttributeError, RuntimeError, TypeError):
             return (False, None)
 
     @staticmethod
@@ -359,29 +220,6 @@ class MeshOperations:
         except (ReferenceError, AttributeError, RuntimeError):
             return False
         return False
-
-
-# --- Memory Optimisation Functions ---
-
-
-def optimise_for_large_mesh(obj: Optional[Object]) -> bool:
-    """
-    Memory optimisation for large meshes.
-
-    Args:
-        obj: The mesh object to optimise
-
-    Returns:
-        True if optimisation was applied, False otherwise
-    """
-    if not obj or obj.type != "MESH" or not obj.data:
-        return False
-
-    poly_count = len(obj.data.polygons)
-    if poly_count > LARGE_MESH_THRESHOLD:
-        MeshOperations.update_mesh_data(obj, with_memory_cleanup=True)
-        return True
-    return False
 
 
 # --- Attachment Points & Slot Empties Functions ---
@@ -418,9 +256,6 @@ def get_attachment_empties(obj: Object, scene_props) -> List[Object]:
             prefix = scene_props.mesh_export_empty_prefix
             if child.name.startswith(prefix):
                 empties.append(child)
-
-    if empties:
-        pass
 
     return empties
 
@@ -475,9 +310,6 @@ def create_slot_empties(obj: Object, scene_props, context: Context) -> List[Obje
         empty.matrix_world = child.matrix_world.copy()
 
         slot_empties.append(empty)
-
-    if slot_empties:
-        pass
 
     return slot_empties
 
@@ -604,9 +436,6 @@ def get_collision_meshes(
                 if child.name.startswith(prefix):
                     collisions.append((child, shape))
                     break
-
-    if collisions:
-        pass
 
     return collisions
 
@@ -754,30 +583,6 @@ def copy_collision_for_export(
     )
 
     return collision_copy
-
-
-@contextlib.contextmanager
-def safe_large_mesh_operation(obj, operation_name):
-    """
-    Context manager for operations on large meshes with memory management.
-
-    Args:
-        obj (bpy.types.Object): The mesh object.
-        operation_name (str): Name of the operation.
-    """
-    poly_count = len(obj.data.polygons) if obj and obj.data else 0
-    is_large = poly_count > LARGE_MESH_THRESHOLD
-
-    if is_large:
-        # Pre-operation cleanup
-        MeshOperations.update_mesh_data(obj, with_memory_cleanup=True)
-
-    try:
-        yield
-    finally:
-        if is_large:
-            # Post-operation cleanup
-            MeshOperations.update_mesh_data(obj, with_memory_cleanup=True)
 
 
 # --- Core Functions ---
@@ -973,12 +778,6 @@ def convert_curve_to_mesh_object(curve_obj, context):
 
         # For metaballs, we need to ensure the view layer is updated
         if curve_obj.type == "META":
-            # Debug metaball properties
-            metaball = curve_obj.data
-            if len(metaball.elements) > 0:
-                for i, element in enumerate(metaball.elements):
-                    pass
-
             # Force view layer update to ensure metaball is evaluated
             context.view_layer.update()
             # Update depsgraph
@@ -1010,10 +809,6 @@ def convert_curve_to_mesh_object(curve_obj, context):
                         preserve_all_data_layers=True, depsgraph=depsgraph
                     )
 
-                # Verify mesh has geometry
-                if mesh and len(mesh.vertices) == 0:
-                    pass
-
                 if mesh:
                     # For metaballs, we need to copy the evaluated mesh to main database
                     # Create a new mesh in main database and copy data
@@ -1032,9 +827,6 @@ def convert_curve_to_mesh_object(curve_obj, context):
                 original_eval.to_mesh_clear()
         else:
             mesh = bpy.data.meshes.new_from_object(obj_eval)
-            # Verify mesh has geometry
-            if mesh and len(mesh.vertices) == 0:
-                pass
 
         if mesh:
             # Create a new mesh object
@@ -1110,169 +902,6 @@ def create_lod_hierarchy(base_obj, lod_objects, group_name, context):
     return parent_empty
 
 
-def merge_collection_objects(collection, context):
-    """
-    Merges all mesh objects in a collection into a single mesh.
-
-    Args:
-        collection (bpy.types.Collection): The collection to merge.
-        context (bpy.context): The current Blender context.
-
-    Returns:
-        bpy.types.Object: The merged mesh object.
-
-    Raises:
-        ValidationError: If collection is empty or has no meshes
-        ProcessingError: If merging fails
-    """
-    # Get all mesh objects in the collection (including converted curves/metaballs)
-    mesh_objects = []
-    temp_objects = []  # Track temporary objects for cleanup
-    skipped_objects = []  # Track objects that were skipped
-
-    for obj in collection.objects:
-        if obj.type == "MESH":
-            # Log geometry nodes that could output instances
-            for mod in obj.modifiers:
-                if mod.type == "NODES" and mod.show_viewport:
-                    pass
-            mesh_objects.append(obj)
-        elif obj.type == "CURVE":
-            # Convert curve to mesh first
-            try:
-                converted = convert_curve_to_mesh_object(obj.copy(), context)
-                mesh_objects.append(converted)
-                temp_objects.append(converted)
-            except Exception as e:
-                skipped_objects.append((obj.name, "curve conversion failed"))
-                continue
-        elif obj.type == "META":
-            # Convert metaball to mesh first
-            try:
-                copy_obj, temp_meta = create_export_copy(obj, context)
-                mesh_objects.append(copy_obj)
-                if temp_meta:
-                    temp_objects.append(temp_meta)
-                temp_objects.append(copy_obj)
-            except Exception as e:
-                skipped_objects.append((obj.name, "metaball conversion failed"))
-                continue
-        elif obj.type == "EMPTY" and obj.instance_type == "COLLECTION":
-            # Handle collection instances (often from geometry nodes)
-            skipped_objects.append((obj.name, "collection instance not supported"))
-        else:
-            # Unsupported object type
-            skipped_objects.append((obj.name, f"unsupported type {obj.type}"))
-
-    # Log summary of skipped objects if any
-    if skipped_objects:
-        skipped_summary = ", ".join(
-            [f"'{name}' ({reason})" for name, reason in skipped_objects]
-        )
-
-    if not mesh_objects:
-        if skipped_objects:
-            raise ValidationError(
-                f"Collection '{collection.name}' contains no valid mesh objects. "
-                f"Skipped {len(skipped_objects)} unsupported object(s)."
-            )
-        raise ValidationError(
-            f"Collection '{collection.name}' contains no valid mesh objects"
-        )
-
-    try:
-        # Create a new bmesh object
-        bm = bmesh.new()
-
-        # Track material remapping
-        merged_materials = []
-
-        for obj in mesh_objects:
-            # Get the evaluated mesh with modifiers applied (including geometry nodes)
-            depsgraph = context.evaluated_depsgraph_get()
-            obj_eval = obj.evaluated_get(depsgraph)
-
-            # Use preserve_all_data_layers to keep custom attributes from geo nodes
-            try:
-                mesh = obj_eval.to_mesh(
-                    preserve_all_data_layers=True, depsgraph=depsgraph
-                )
-
-                # Check if this object has geometry nodes and log it
-                has_geo_nodes = any(
-                    m.type == "NODES" for m in obj.modifiers if m.show_viewport
-                )
-                if has_geo_nodes:
-                    pass
-
-                # Create a transformation matrix
-                transform_matrix = obj.matrix_world
-
-                # Add materials and create mapping
-                material_offset = len(merged_materials)
-                for mat in obj.data.materials:
-                    if mat:
-                        merged_materials.append(mat)
-
-                # Create temporary bmesh for this object
-                temp_bm = bmesh.new()
-                try:
-                    temp_bm.from_mesh(mesh)
-
-                    # Apply transformation
-                    temp_bm.transform(transform_matrix)
-
-                    # Remap material indices
-                    for face in temp_bm.faces:
-                        face.material_index += material_offset
-
-                    # Merge into main bmesh
-                    temp_mesh = bpy.data.meshes.new(name="temp")
-                    temp_bm.to_mesh(temp_mesh)
-                    bm.from_mesh(temp_mesh)
-                    bpy.data.meshes.remove(temp_mesh)
-                finally:
-                    temp_bm.free()
-            finally:
-                # Always clean up evaluated mesh
-                obj_eval.to_mesh_clear()
-
-        # Remove duplicate vertices
-        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=0.0001)
-
-        # Create the final mesh
-        merged_mesh = bpy.data.meshes.new(name=f"{collection.name}_merged")
-        bm.to_mesh(merged_mesh)
-        bm.free()
-
-        # Create the merged object
-        merged_obj = bpy.data.objects.new(
-            name=f"{collection.name}_LOD0", object_data=merged_mesh
-        )
-
-        # Assign materials
-        for mat in merged_materials:
-            merged_obj.data.materials.append(mat)
-
-        # Link to scene
-        context.collection.objects.link(merged_obj)
-
-        # Clean up temporary objects
-        for temp_obj in temp_objects:
-            bpy.data.objects.remove(temp_obj, do_unlink=True)
-
-        return merged_obj
-
-    except Exception as e:
-        # Clean up on failure
-        for temp_obj in temp_objects:
-            try:
-                bpy.data.objects.remove(temp_obj, do_unlink=True)
-            except (ReferenceError, RuntimeError):
-                pass
-        raise ProcessingError(f"Failed to merge collection: {e}") from e
-
-
 def create_export_copy(original_obj, context):
     """
     Creates a linked copy of the object and its data without mode switching.
@@ -1331,28 +960,10 @@ def create_export_copy(original_obj, context):
                 # Link to scene temporarily for duplication
                 context.collection.objects.link(mesh_obj)
 
-                # Apply smooth shading to metaball mesh
+                # Apply smooth shading to the metaball mesh
                 # (metaballs are inherently smooth)
-                # Use modern Blender 4.1+ API for smooth shading
-                try:
-                    # Apply basic smooth shading
-                    for poly in mesh_obj.data.polygons:
-                        poly.use_smooth = True
-
-                    # For Blender 4.1+, use "Smooth by Angle" modifier
-                    # instead of deprecated operator
-                    # Check if we can add the modifier (Blender 4.1+)
-                    if hasattr(bpy.types, "NodesModifier"):
-                        # Try to add smooth by angle modifier
-                        smooth_mod = mesh_obj.modifiers.new(
-                            name="Smooth by Angle", type="NODES"
-                        )
-                        # Note: In production, you'd set up the geometry nodes tree here
-                        # For now, basic smooth shading is sufficient for metaballs
-                        mesh_obj.modifiers.remove(smooth_mod)
-
-                except (AttributeError, RuntimeError):
-                    pass
+                for poly in mesh_obj.data.polygons:
+                    poly.use_smooth = True
 
                 # Store the temporary mesh object for cleanup later
                 temp_metaball_mesh = mesh_obj
@@ -1408,9 +1019,6 @@ def create_export_copy(original_obj, context):
             # Make Mesh Data Single User (for regular meshes or after conversion)
             if copy_obj and copy_obj.data and copy_obj.data.users > 1:
                 copy_obj.data = copy_obj.data.copy()
-
-                # Optimise memory for large meshes after making single user
-                optimise_for_large_mesh(copy_obj)
 
             return copy_obj, temp_metaball_mesh
 
@@ -2104,9 +1712,6 @@ def apply_mesh_modifiers(obj, modifier_mode="VISIBLE"):
     override["active_object"] = obj
     override["selected_objects"] = [obj]
     override["selected_editable_objects"] = [obj]
-    applied_modifiers = []
-    poly_count = len(obj.data.polygons)
-    is_large_mesh = poly_count > LARGE_MESH_THRESHOLD
 
     try:
         for modifier in obj.modifiers[:]:  # Iterate over a copy
@@ -2123,12 +1728,6 @@ def apply_mesh_modifiers(obj, modifier_mode="VISIBLE"):
                 try:
                     with bpy.context.temp_override(**override):
                         bpy.ops.object.modifier_apply(modifier=mod_name)
-                    applied_modifiers.append(mod_name)
-
-                    # Memory cleanup for large meshes after every 3 modifiers
-                    if is_large_mesh and len(applied_modifiers) % 3 == 0:
-                        MeshOperations.update_mesh_data(obj, with_memory_cleanup=True)
-
                 except (RuntimeError, ReferenceError) as e:
                     failed_modifiers.append((mod_name, describe_error(e)))
     finally:
@@ -2136,266 +1735,6 @@ def apply_mesh_modifiers(obj, modifier_mode="VISIBLE"):
             bpy.ops.object.mode_set(mode=current_mode)
 
     return failed_modifiers
-
-
-def compress_textures(obj, ratio, export_path=None, save_compressed=True):
-    """
-    Compresses textures based on decimation ratio with no user input required.
-
-    Args:
-        obj:    The mesh object whose textures should be compressed
-        ratio:  The decimation ratio
-                1.0 = full quality, 0.01 = heavy decimation
-        export_path: Directory to save compressed textures to
-        save_compressed: Whether to save compressed textures to disk
-
-    Returns:
-        List of modified image names for reporting
-    """
-    if not obj or obj.type != "MESH":
-        return []
-
-
-    # Get all materials on the object
-    materials = obj.data.materials
-    if not materials:
-        return []
-
-
-    modified_images = []
-
-    # First pass - collect all unique images and nodes using them
-    image_nodes = {}  # {image: [nodes using this image]}
-    for mat in materials:
-        if not mat or not mat.node_tree:
-            continue
-
-        # Find all image texture nodes in the material
-        for node in mat.node_tree.nodes:
-            if node.type == "TEX_IMAGE" and node.image:
-                if node.image not in image_nodes:
-                    image_nodes[node.image] = []
-                image_nodes[node.image].append((mat, node))
-
-    # Nothing to do if no images found
-    if not image_nodes:
-        return []
-
-
-    # Calculate compression amount based on decimation ratio
-    compression_factor = max(ratio**0.9, 0.05)  # Limit max compression to 1/20
-    min_dimension = 64  # Minimum texture size
-
-    # Process each image
-    for orig_img, nodes_using_img in image_nodes.items():
-        try:
-            # Skip packed, or invalid images
-            if not orig_img.has_data or orig_img.size[0] == 0 or orig_img.size[1] == 0:
-                continue
-
-            # Skip already compressed images
-            # (but allow recompression if different ratio)
-            if orig_img.name.endswith("_LOD"):
-                continue
-
-            # Calculate new resolution
-            orig_width, orig_height = orig_img.size
-            is_power_of_2 = (orig_width & (orig_width - 1) == 0) and (
-                orig_height & (orig_height - 1) == 0
-            )
-
-            new_width = max(int(orig_width * compression_factor), min_dimension)
-            new_height = max(int(orig_height * compression_factor), min_dimension)
-
-            # Round to power of 2 if original was power of 2
-            if is_power_of_2:
-                new_width = 2 ** max(0, (new_width - 1).bit_length())
-                new_height = 2 ** max(0, (new_height - 1).bit_length())
-
-            # Skip if size hasn't changed
-            if (new_width, new_height) == (orig_width, orig_height):
-                continue
-
-            # Create a copy of the original image with unique name based on ratio
-            ratio_suffix = f"{int(ratio * 100):02d}"  # Convert 0.75 to "75"
-            copy_name = f"{orig_img.name}_LOD{ratio_suffix}"
-
-            # Check if copy already exists, reuse if it does
-            copied_img = bpy.data.images.get(copy_name)
-            if copied_img:
-                # If dimensions don't match our target, recreate it
-                if copied_img.size[0] != new_width or copied_img.size[1] != new_height:
-                    bpy.data.images.remove(copied_img)
-                    copied_img = None
-
-            if not copied_img:
-                # Create new image with proper dimensions
-                copied_img = bpy.data.images.new(
-                    name=copy_name,
-                    width=new_width,
-                    height=new_height,
-                    alpha=True
-                    if hasattr(orig_img, "alpha") and orig_img.alpha
-                    else False,
-                    float_buffer=orig_img.is_float
-                    if hasattr(orig_img, "is_float")
-                    else False,
-                )
-
-                # Copy pixel data from original and resize using a more reliable method
-                if orig_img.has_data and len(orig_img.pixels) > 0:
-                    try:
-                        # Ensure original image is loaded and packed
-                        if not orig_img.packed_file and orig_img.filepath:
-                            orig_img.reload()
-
-                        # Use a different approach: create at target size
-                        # and use GPU for scaling
-                        # First, save original to a temporary location
-                        # if it has a filepath
-                        import tempfile
-
-                        if orig_img.filepath and os.path.exists(
-                            bpy.path.abspath(orig_img.filepath)
-                        ):
-                            # Use the existing file
-                            source_path = bpy.path.abspath(orig_img.filepath)
-                            # Load the image into the new image and scale it
-                            copied_img.filepath_raw = source_path
-                            copied_img.reload()
-
-                            # Now scale to target size
-                            copied_img.scale(new_width, new_height)
-                        else:
-                            # Image is procedural or packed, save it temporarily
-                            temp_file = tempfile.NamedTemporaryFile(
-                                suffix=".png", delete=False
-                            )
-                            temp_file.close()
-
-                            with temporary_image_file(temp_file.name) as temp_path:
-                                # Save the original image to temp file
-                                orig_img.filepath_raw = temp_path
-                                orig_img.file_format = "PNG"
-                                orig_img.save()
-
-                                # Load the image into the new image and scale it
-                                copied_img.filepath_raw = temp_path
-                                copied_img.reload()
-
-                                # Now scale to target size
-                                copied_img.scale(new_width, new_height)
-
-                        # Copy other relevant properties
-                        copied_img.colorspace_settings.name = (
-                            orig_img.colorspace_settings.name
-                        )
-
-                    except (ReferenceError, RuntimeError, AttributeError, OSError):
-                        # Clean up failed copy
-                        if copied_img:
-                            bpy.data.images.remove(copied_img)
-                        continue
-
-
-                # Save compressed texture to disk if requested
-                if save_compressed and export_path:
-                    try:
-                        # Determine file extension from original
-                        orig_ext = ".jpg"  # Default
-                        if orig_img.filepath:
-                            orig_ext = os.path.splitext(orig_img.filepath)[1] or ".jpg"
-                        elif "." in orig_img.name:
-                            orig_ext = "." + orig_img.name.split(".")[-1]
-
-                        # Create compressed texture filename
-                        base_name = os.path.splitext(orig_img.name)[0]
-                        compressed_filename = f"{base_name}_LOD{ratio_suffix}{orig_ext}"
-                        compressed_filepath = os.path.join(
-                            export_path, compressed_filename
-                        )
-
-                        # Save the compressed texture
-                        copied_img.filepath_raw = compressed_filepath
-                        copied_img.file_format = (
-                            "JPEG" if orig_ext.lower() in [".jpg", ".jpeg"] else "PNG"
-                        )
-                        copied_img.save()
-
-
-                    except (ReferenceError, RuntimeError, OSError):
-                        pass
-
-            # Update material nodes to use the copied image
-            for mat, node in nodes_using_img:
-                node.image = copied_img
-
-            modified_images.append(
-                f"{orig_img.name} ({orig_width}x{orig_height} "
-                f"→ {new_width}x{new_height})"
-            )
-
-            # Store original image reference on the object for restoration
-            if "original_textures" not in obj:
-                obj["original_textures"] = {}
-
-            obj["original_textures"][copy_name] = orig_img.name
-
-        except (ReferenceError, RuntimeError, AttributeError, KeyError):
-            continue
-
-    return modified_images
-
-
-def restore_original_textures(obj):
-    """
-    Restores original textures after exportby replacing
-    compressed copies with originals.
-
-    Args:
-        obj (bpy.types.Object): The object whose textures to restore.
-
-    Returns:
-        None
-    """
-    if not obj or obj.type != "MESH" or "original_textures" not in obj:
-        return
-
-    texture_map = obj.get("original_textures", {})
-    if not texture_map:
-        return
-
-
-    # Get all materials on the object
-    materials = obj.data.materials
-    if not materials:
-        return
-
-    # Find all image texture nodes and restore originals
-    for mat in materials:
-        if not mat or not mat.node_tree:
-            continue
-
-        for node in mat.node_tree.nodes:
-            if node.type == "TEX_IMAGE" and node.image:
-                # Check if this is an LOD image that needs restoration
-                if node.image.name in texture_map:
-                    original_name = texture_map[node.image.name]
-                    original_img = bpy.data.images.get(original_name)
-
-                    if original_img:
-                        node.image = original_img
-
-    # Clean up the mapping
-    del obj["original_textures"]
-
-    # Delete any unused LOD textures
-    try:
-        for img in list(bpy.data.images):  # Use list to avoid iteration issues
-            if "_LOD" in img.name and img.users == 0:
-                bpy.data.images.remove(img)
-    except (ReferenceError, RuntimeError):
-        pass
 
 
 def apply_decimate_modifier(obj, ratio, decimate_type, sym_axis="X", sym=False):
@@ -2414,13 +1753,6 @@ def apply_decimate_modifier(obj, ratio, decimate_type, sym_axis="X", sym=False):
     """
     if not obj or obj.type != "MESH":
         return
-
-    # Get initial poly count
-    initial_poly_count = len(obj.data.polygons)
-
-    # Memory optimisation for very large meshes before decimation
-    if initial_poly_count > VERY_LARGE_MESH_THRESHOLD:
-        MeshOperations.update_mesh_data(obj, with_memory_cleanup=True)
 
     current_mode = obj.mode
     MeshOperations.safe_mode_set(obj, "OBJECT")
@@ -2457,15 +1789,6 @@ def apply_decimate_modifier(obj, ratio, decimate_type, sym_axis="X", sym=False):
         with bpy.context.temp_override(**override):
             bpy.ops.object.modifier_apply(modifier=mod_name)
 
-        # Log final results
-        final_poly_count = len(obj.data.polygons)
-        actual_ratio = (
-            final_poly_count / initial_poly_count if initial_poly_count > 0 else 0
-        )
-
-        # No texture compression details to log
-        pass
-
     except Exception as e:
         if mod_name in obj.modifiers:
             try:
@@ -2498,12 +1821,6 @@ def triangulate_mesh(obj, method="BEAUTY", keep_normals=True):
     # FBX call, which set the exporter's triangulate flag when this method is selected.
     if method == "FAST":
         return
-
-    poly_count = len(obj.data.polygons)
-
-    # Memory optimisation for large meshes before triangulation
-    if poly_count > LARGE_MESH_THRESHOLD:
-        MeshOperations.update_mesh_data(obj, with_memory_cleanup=True)
 
     current_mode = obj.mode
     MeshOperations.safe_mode_set(obj, "OBJECT")
@@ -2757,9 +2074,6 @@ def save_external_textures(
                             # Scale the temporary image
                             temp_img.scale(new_width, new_height)
                             img_to_save = temp_img
-                        else:
-                            if adjusted_target_size is not None:
-                                pass
 
                         # Set the save path and format, restoring both (and the
                         # scene's JPEG quality) afterwards even if saving fails,
@@ -2806,12 +2120,6 @@ def save_external_textures(
                         node.image = external_img
 
                         saved_textures.append(external_filename)
-                        size_info = f"{orig_width}x{orig_height}"
-                        if needs_resize:
-                            size_info += f" → {new_width}x{new_height}"
-                        texture_type = "normal map" if is_normal else "texture"
-                    else:
-                        pass
 
                 except (ReferenceError, RuntimeError, AttributeError, OSError, KeyError):
                     pass
@@ -2887,7 +2195,6 @@ def export_object(
         ExportFormatError: If the export fails, with the reason.
     """
     fmt = scene_props.mesh_export_format
-    # base_file_path = os.path.splitext(file_path)[0] # Ensure no extension yet
     base_file_path = file_path
 
     # "Fast" triangulation defers to the format exporter (use_triangles etc.) instead
@@ -2916,20 +2223,13 @@ def export_object(
         export_quality = 100
         downscale_size = "KEEP"
 
-    # Check mesh size and optimise if needed
-    mesh_size = len(obj.data.polygons) if obj.data else 0
-    if mesh_size > LARGE_MESH_THRESHOLD:
-        MeshOperations.update_mesh_data(obj, with_memory_cleanup=True)
-        MeshOperations.update_view_layer()
-
     # Save external textures if not embedding
-    external_textures = []
     original_references = {}
     if not scene_props.mesh_export_embed_textures:
         export_dir = os.path.dirname(export_filepath)
         lod_suffix = f"_LOD{lod_level:02d}" if lod_level is not None else ""
 
-        external_textures, original_references = save_external_textures(
+        _, original_references = save_external_textures(
             obj,
             export_dir,
             lod_suffix,
@@ -3032,10 +2332,6 @@ def export_object(
                     export_triangulated_mesh=exporter_triangulate,
                 )
             elif fmt == "GLTF":
-                # GLTF doesn't support global scale - warn if scale is not 1.0
-                if abs(export_scale - 1.0) > 1e-6:
-                    pass
-
                 # For GLTF, textures are always embedded in GLB or copied with GLTF
                 bpy.ops.export_scene.gltf(
                     filepath=export_filepath,
@@ -3068,10 +2364,6 @@ def export_object(
                     export_draco_texcoord_quantization=12,
                 )
             elif fmt == "USD":
-                # USD doesn't support global scale - warn if scale is not 1.0
-                if abs(export_scale - 1.0) > 1e-6:
-                    pass
-
                 bpy.ops.wm.usd_export(
                     filepath=export_filepath,
                     selected_objects_only=True,
@@ -3112,68 +2404,9 @@ def export_object(
             else:
                 raise ExportFormatError(f"Unsupported export format '{fmt}'")
 
-            # Get file size
-            file_size = os.path.getsize(export_filepath)
-            file_size_mb = file_size / (1024 * 1024)
-
-            # Calculate approximate size breakdown for GLTF/GLB
-            size_info = f"Size: {file_size_mb:.2f} MB"
-
-            # Add external texture info if any were saved
-            if external_textures:
-                export_dir = os.path.dirname(export_filepath)
-                total_texture_size = 0
-
-                for tex_filename in external_textures:
-                    tex_path = os.path.join(export_dir, tex_filename)
-                    try:
-                        total_texture_size += os.path.getsize(tex_path)
-                    except OSError:
-                        pass
-
-                if total_texture_size > 0:
-                    texture_size_mb = total_texture_size / (1024 * 1024)
-                    size_info += (
-                        f" + {len(external_textures)} texture(s): "
-                        f"{texture_size_mb:.2f} MB"
-                    )
-                    size_info += f" (Total: {file_size_mb + texture_size_mb:.2f} MB)"
-
-            # For GLTF JSON format, also check for other texture files
-            elif fmt == "GLTF" and scene_props.mesh_export_gltf_type == "GLTF_SEPARATE":
-                export_dir = os.path.dirname(export_filepath)
-                texture_files = []
-                total_texture_size = 0
-
-                # Look for common image formats in the same directory
-                for ext in [".jpg", ".jpeg", ".png", ".webp"]:
-                    pattern = os.path.join(export_dir, f"*{ext}")
-                    import glob
-
-                    texture_files.extend(glob.glob(pattern))
-
-                if texture_files:
-                    for tex_file in texture_files:
-                        try:
-                            total_texture_size += os.path.getsize(tex_file)
-                        except OSError:
-                            pass
-
-                    texture_size_mb = total_texture_size / (1024 * 1024)
-                    size_info += (
-                        f" + {len(texture_files)} texture(s): {texture_size_mb:.2f} MB"
-                    )
-                    size_info += f" (Total: {file_size_mb + texture_size_mb:.2f} MB)"
-
-            elif fmt == "GLTF" and scene_props.mesh_export_gltf_type == "GLB":
-                # Rough estimate: with compression, ~100 bytes per triangle
-                estimated_mesh_size_mb = (mesh_size * 100) / (1024 * 1024)
-                estimated_texture_size_mb = file_size_mb - estimated_mesh_size_mb
-                if estimated_texture_size_mb > 0:
-                    size_info += (
-                        f" (est. mesh: {estimated_mesh_size_mb:.1f} MB, "
-                        f"textures: {estimated_texture_size_mb:.1f} MB)"
-                    )
+            # An exporter can finish without writing anything
+            if not os.path.isfile(export_filepath):
+                raise ExportFormatError("The exporter did not write a file")
 
         except Exception as e:
             # Pass the reason on, so the operator can report it to the user
@@ -3218,34 +2451,20 @@ def cleanup_object(obj, obj_name_for_log):
     """
     if not obj:
         return
-    log_name = obj_name_for_log if obj_name_for_log else "unnamed object"
 
-    # No texture restoration needed with the new simple system
-    pass
-
-    # Then remove the object
     try:
         # Empties have no data: only meshes need the data clean-up below
         mesh_data = obj.data if obj.type == "MESH" else None
         num_users = mesh_data.users if mesh_data else 0
-        poly_count = len(mesh_data.polygons) if mesh_data else 0
-        was_large_mesh = poly_count > LARGE_MESH_THRESHOLD
 
         bpy.data.objects.remove(obj, do_unlink=True)
 
         # If the mesh data had only this object as a user, remove it too
         if num_users == 1 and mesh_data:
             try:
-                # Clear geometry data for large meshes to free memory immediately
-                if was_large_mesh and hasattr(mesh_data, "clear_geometry"):
-                    mesh_data.clear_geometry()
                 bpy.data.meshes.remove(mesh_data)
             except (ReferenceError, RuntimeError):
                 pass
-
-        # Force garbage collection for large meshes
-        if was_large_mesh:
-            MemoryManager.request_cleanup(force=True)
 
     except (ReferenceError, RuntimeError):
         pass
@@ -3311,7 +2530,7 @@ def list_available_presets() -> List[str]:
     """
     try:
         preset_dir = get_preset_directory()
-    except ResourceError as e:
+    except ResourceError:
         return []
 
     if not os.path.exists(preset_dir):
@@ -3466,18 +2685,14 @@ def deserialise_settings_from_dict(settings, data: dict) -> None:
         settings: MeshExporterSettings PropertyGroup instance
         data: Dictionary with property names and values
 
-    Raises:
-        ProcessingError: If critical settings cannot be applied
+    Settings the property group does not have, or that reject the saved
+    value, are skipped: loading the rest of a preset is still useful.
 
     Example:
         >>> settings = context.scene.mesh_exporter
         >>> data = {'mesh_export_format': 'FBX', 'mesh_export_scale': 1.0}
         >>> deserialise_settings_from_dict(settings, data)
     """
-    errors = []
-    applied_count = 0
-    skipped_count = 0
-
     for prop_name, value in data.items():
         # Skip preset bookkeeping properties (older presets may contain them)
         if prop_name in PRESET_STATE_PROPERTIES:
@@ -3485,21 +2700,13 @@ def deserialise_settings_from_dict(settings, data: dict) -> None:
 
         # Check if property exists on settings
         if not hasattr(settings, prop_name):
-            skipped_count += 1
             continue
 
         # Try to set the property
         try:
             setattr(settings, prop_name, value)
-            applied_count += 1
-        except (AttributeError, TypeError) as e:
-            error_msg = f"Failed to set {prop_name} = {value}: {e}"
-            errors.append(error_msg)
-
-
-    if errors:
-        # Log errors but don't raise exception - partial loading is acceptable
-        pass
+        except (AttributeError, TypeError):
+            continue
 
 
 def initialise_builtin_presets() -> None:
@@ -3516,7 +2723,7 @@ def initialise_builtin_presets() -> None:
     """
     try:
         preset_dir = get_preset_directory()
-    except ResourceError as e:
+    except ResourceError:
         return
 
     # Seed the user preset folder from the presets shipped with the extension.
@@ -3987,7 +3194,6 @@ class MESH_OT_batch_export(Operator):
         # exported alongside their parent render mesh, not as their own files.
         if scene_props.mesh_export_include_collisions:
             filtered = []
-            skipped_collisions = []
             for obj in objects_to_export:
                 parent = obj.parent
                 if parent is not None:
@@ -3996,12 +3202,9 @@ class MESH_OT_batch_export(Operator):
                         for child, _ in get_collision_meshes(parent, scene_props)
                     }
                     if obj in collision_children:
-                        skipped_collisions.append(obj.name)
                         continue
                 filtered.append(obj)
 
-            if skipped_collisions:
-                pass
             objects_to_export = filtered
 
             if not objects_to_export:
@@ -4102,7 +3305,7 @@ class MESH_OT_batch_export(Operator):
 
                     # Only rename for the LOD level: the copy already carries
                     # LOD0's scale, rotation and location.
-                    lod_obj_name = rename_lod_object(lod_obj, base_name, lod_level)
+                    rename_lod_object(lod_obj, base_name, lod_level)
 
                     # Apply decimation via the shared helper so the
                     # COLLAPSE-only ratio guard and symmetry handling stay
@@ -4173,8 +3376,8 @@ class MESH_OT_batch_export(Operator):
                 temp_empty.select_set(True)
             context.view_layer.objects.active = parent_empty
 
-            # Determine object types based on whether we have empties
-            fbx_object_types = {"MESH", "EMPTY"} if temp_empties else {"MESH", "EMPTY"}
+            # The LodGroup parent is an empty, so empties are always exported
+            fbx_object_types = {"MESH", "EMPTY"}
 
             # Resolve a degenerate forward/up pair the same way as the
             # per-object FBX export, so both write the same axis header.
@@ -4366,14 +3569,6 @@ class MESH_OT_batch_export(Operator):
                 cleanup_object(base_lod_obj, "base_lod_object")
             if temp_metaball_mesh:
                 cleanup_object(temp_metaball_mesh, "temp_metaball_mesh")
-
-            # Memory cleanup for large meshes
-            if (
-                original_obj.type == "MESH"
-                and len(original_obj.data.polygons if original_obj.data else [])
-                > LARGE_MESH_THRESHOLD
-            ):
-                MemoryManager.request_cleanup()
 
         return successful_exports, failed_exports
 
@@ -4746,14 +3941,6 @@ class MESH_OT_batch_export(Operator):
             for temp_mesh in temp_metaball_meshes:
                 cleanup_object(temp_mesh, "temp_metaball_mesh")
 
-            # Memory cleanup for large batch exports
-            if len(objects_to_export) > 5 or any(
-                obj.type == "MESH"
-                and len(obj.data.polygons if obj.data else []) > LARGE_MESH_THRESHOLD
-                for obj in objects_to_export
-            ):
-                MemoryManager.request_cleanup()
-
     def _apply_modifiers(self, obj, source_name, scene_props):
         """Apply modifiers to an export copy, noting any that cannot be applied."""
         failed = apply_mesh_modifiers(obj, scene_props.mesh_export_apply_modifiers)
@@ -4933,7 +4120,6 @@ class MESH_OT_batch_export(Operator):
                     return {"CANCELLED"}
                 finally:
                     wm.progress_end()
-                    MemoryManager.cleanup_if_pending()
 
             else:
                 # Standard per-object export
@@ -4978,8 +4164,6 @@ class MESH_OT_batch_export(Operator):
                     return {"CANCELLED"}
                 finally:
                     wm.progress_end()
-                    # Ensure any pending memory cleanup is performed
-                    MemoryManager.cleanup_if_pending()
         finally:
             restore_selection(context, original_active, original_selected)
 
@@ -5506,7 +4690,7 @@ class MESH_OT_reset_preset_to_default(Operator):
         return {"FINISHED"}
 
 
-# --- Registration ---
+# --- Registration (classes are registered by __init__.py) ---
 classes = (
     MESH_OT_batch_export,
     OBJECT_OT_select_by_name,
@@ -5519,19 +4703,3 @@ classes = (
 )
 
 
-def register():
-    """Registers operator classes."""
-    for cls in classes:
-        try:
-            bpy.utils.register_class(cls)
-        except ValueError:
-            pass  # Already registered
-
-
-def unregister():
-    """Unregisters operator classes."""
-    for cls in reversed(classes):
-        try:
-            bpy.utils.unregister_class(cls)
-        except RuntimeError:
-            pass  # Already unregistered

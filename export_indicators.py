@@ -296,7 +296,6 @@ def update_all_export_statuses():
     """
     current_time = time.time()
     needs_redraw = False
-    status_changes = []
 
     if not bpy.data or not bpy.data.objects:
         return False
@@ -316,11 +315,6 @@ def update_all_export_statuses():
 
             elapsed_time = current_time - export_time
             old_status_val = obj.get(EXPORT_STATUS_PROP, ExportStatus.NONE.value)
-            old_status_name = (
-                ExportStatus(old_status_val).name
-                if isinstance(old_status_val, int)
-                else "UNKNOWN"
-            )
 
             new_status = ExportStatus.NONE
             if elapsed_time < FRESH_DURATION_SECONDS:
@@ -332,9 +326,6 @@ def update_all_export_statuses():
 
             # Only act when there's a status change
             if new_status_val != old_status_val:
-                status_changes.append(
-                    (obj.name, old_status_name, new_status.name, elapsed_time)
-                )
                 needs_redraw = True
 
                 # State transition logic
@@ -468,34 +459,10 @@ class MESH_OT_clear_all_indicators(Operator):
         return {"FINISHED"}
 
 
-class MESH_OT_debug_update_indicators(Operator):
-    """Forces an immediate update of all export indicators."""
-
-    bl_idname = "mesh.debug_update_indicators"
-    bl_label = "Update Export Indicators"
-    bl_options = {"REGISTER"}
-
-    def execute(self, context):
-        """Runs the update operation."""
-        status_changed = update_all_export_statuses()
-
-        msg = f"Export indicators updated. Status changed: {status_changed}"
-        self.report({"INFO"}, msg)
-
-        # Force redraw
-        for window in context.window_manager.windows:
-            if window.screen:
-                for area in window.screen.areas:
-                    area.tag_redraw()
-
-        return {"FINISHED"}
-
-
 # --- Registration ---
 
 operators_to_register = (
     MESH_OT_clear_all_indicators,
-    MESH_OT_debug_update_indicators,
 )
 
 

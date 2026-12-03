@@ -5,18 +5,17 @@
 ![Blender: 4.2+](https://img.shields.io/badge/Blender-4.2+-orange.svg)
 ![Large Mesh Support](https://img.shields.io/badge/Large%20Mesh-2M%2B%20Polygons-red.svg)
 
-A streamlined Blender add-on designed for game development workflows. Batch export meshes, curves, and metaballs with advanced memory optimisation, game engine naming conventions, LOD hierarchy export, texture optimisation, and visual export indicators. Features robust modifier control and handles large, complex meshes (2M+ polygons) without crashes.
+A streamlined Blender add-on designed for game development workflows. Batch export meshes, curves, and metaballs with game engine naming conventions, LOD hierarchy export, texture optimisation, and visual export indicators. Features robust modifier control and handles large, complex meshes (2M+ polygons) without crashes.
 
 [![EasyMesh demo - Watch Video](https://cdn.loom.com/sessions/thumbnails/567dea7f7cf84f91939d159807d6659d-e7c0d4f2068a7d8d-full-play.gif)](https://www.loom.com/share/567dea7f7cf84f91939d159807d6659d?sid=dd68ecd1-58dc-43c4-b74b-cfeaa82f4553)
 
 ## Features
 
-### 🚀 **Performance & Memory Optimisation**
+### 🚀 **Performance**
 
-* **Large Mesh Support:** Handles meshes with 2+ million polygons without crashes
-* **Smart Memory Management:** Automatic garbage collection and cleanup for large meshes (>500K polygons)
-* **Progressive Processing:** Memory cleanup every 3 modifiers during heavy modifier stacks
-* **Threshold-Based Optimisation:** Different strategies for large (500K+) and very large (1M+) meshes
+* **Large Mesh Support:** Handles meshes with 2+ million polygons
+* **Fast FBX Export:** Axis conversion and scale are applied to the mesh in one pass rather than by the exporter's slow per-vertex loop
+* **Fast Triangulation:** An optional method that leaves triangulation to the format exporter for much quicker dense-mesh exports
 
 ### 🎛️ **Advanced Modifier Control**
 
@@ -25,7 +24,6 @@ A streamlined Blender add-on designed for game development workflows. Batch expo
   * **Visible:** Apply only viewport-visible modifiers (default)
   * **Render:** Apply only render-enabled modifiers
 * **Smart Processing:** Respects Blender's modifier visibility states
-* **Memory Efficient:** Automatic cleanup between modifier applications
 
 ### 📦 **Batch Export**
 
@@ -66,7 +64,6 @@ A streamlined Blender add-on designed for game development workflows. Batch expo
 
 * **Triangulation:** Multiple methods (Beauty, Fixed, Alternate, Shortest Diagonal) with normal preservation, plus a **Fast** method that defers triangulation to the format exporter for much quicker dense-mesh exports
 * **Smoothing Control:** Format-specific smoothing options (Face, Edge, Off)
-* **Memory-Safe Operations:** All processing optimised for large mesh stability
 
 ### 📊 **LOD Generation & Hierarchy Export**
 
@@ -170,16 +167,6 @@ You can also find the add-on directly on [Blender Extensions](https://extensions
    * Status messages reported in Blender's info area
 
 ## Performance & Large Mesh Handling
-
-### 🔧 **Automatic Optimisations**
-
-The add-on automatically detects and optimises for large meshes:
-
-* **500K+ polygons:** Basic memory management with progressive cleanup
-* **1M+ polygons:** Aggressive memory optimisation and pre-processing cleanup
-* **Memory cleanup:** Automatic garbage collection every 3 modifiers during heavy operations
-* **Smart processing:** Different strategies based on mesh complexity
-* **LOD Reuse:** Progressive building reduces memory by 60% and time by 40-50%
 
 ### 💡 **Performance Tips**
 
