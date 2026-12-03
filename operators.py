@@ -14,6 +14,8 @@ import contextlib
 import re
 import math
 import json
+
+import numpy as np
 from datetime import datetime
 from mathutils import Matrix
 from bpy_extras.io_utils import axis_conversion
@@ -467,8 +469,8 @@ def attach_export_child(child: Object, export_obj: Object, source_obj: Object,
                         child_world: Matrix) -> None:
     """Parent a temporary child (empty, slot or collision) to an export copy.
 
-    setup_export_object bakes the source object's rotation and scale into the
-    export copy's mesh, so the copy's local axes line up with the world and
+    setup_export_object bakes the source object's full world 3x3 matrix
+    (rotation, scale, shear and delta transforms) into the export copy's mesh, so the copy's local axes line up with the world and
     its origin sits where the source object's origin was. Any location change
     and export scale it applies act on the whole hierarchy, so a child placed
     at its world offset from the source origin keeps the same position
@@ -1592,11 +1594,13 @@ def setup_export_object(
     """
     Renames object, applies prefix/suffix/LOD naming, zeros location.
 
-    The object is unparented (keeping its world transform) and its rotation
-    and scale are baked into the mesh, so afterwards its local axes match the
-    world axes. For FBX, the axis conversion and export scale are applied
-    later, by export_object, so modifiers and decimation still run in
-    Blender's own space.
+    The object is unparented (keeping its world transform) and its full world
+    3x3 matrix (rotation, scale, shear and delta transforms) is baked into the
+    mesh, so afterwards its local axes match the world axes. Constraints and
+    animation are removed from the object once baked. Callers apply modifiers
+    before this, so they evaluate in the object's own local space as in the
+    viewport. For FBX, the axis conversion and export scale are applied
+    later, by export_object, so decimation still runs in Blender's own space.
 
     Args:
         obj (bpy.types.Object): The object to set up for export.
@@ -1689,20 +1693,64 @@ def rename_lod_object(obj, base_name, lod_level):
     return obj.name
 
 
+def _corner_keys(mesh):
+    """Return one key per face corner that identifies its (face, vertex) pair.
+
+    Flipping a face reorders its corners but keeps each face's vertices, so
+    the key finds the same corner before and after a flip.
+    """
+    loop_count = len(mesh.loops)
+    vertex_indices = np.empty(loop_count, dtype=np.int64)
+    mesh.loops.foreach_get("vertex_index", vertex_indices)
+    loop_totals = np.empty(len(mesh.polygons), dtype=np.int64)
+    mesh.polygons.foreach_get("loop_total", loop_totals)
+    face_indices = np.repeat(np.arange(len(mesh.polygons), dtype=np.int64), loop_totals)
+    return face_indices * len(mesh.vertices) + vertex_indices
+
+
 def transform_mesh_data(mesh, matrix):
-    """Transform a mesh's vertices and shape keys by ``matrix``.
+    """Transform a mesh's vertices, shape keys and custom normals by ``matrix``.
 
     ``Mesh.transform`` leaves the face winding alone, so a mirroring matrix
     (negative determinant) would turn the mesh inside out. In that case the
     faces are flipped as well, as Blender's own Apply Transform does.
 
+    ``Mesh.flip_normals`` does not handle custom normals, and non-uniform
+    scale distorts them, so custom normals are read before the transform,
+    transformed by the inverse transpose and written back to the same
+    corners afterwards.
+
     Args:
         mesh (bpy.types.Mesh): The mesh to transform.
         matrix (mathutils.Matrix): 4x4 transform matrix.
     """
+    mat3 = matrix.to_3x3()
+    flip = mat3.determinant() < 0.0
+
+    custom_normals = None
+    if mesh.has_custom_normals and len(mesh.loops) > 0:
+        custom_normals = np.empty(len(mesh.loops) * 3, dtype=np.float32)
+        mesh.corner_normals.foreach_get("vector", custom_normals)
+        custom_normals = custom_normals.reshape(-1, 3)
+        normal_matrix = np.array(mat3.inverted_safe().transposed(), dtype=np.float32)
+        custom_normals = custom_normals @ normal_matrix.T
+        lengths = np.linalg.norm(custom_normals, axis=1, keepdims=True)
+        custom_normals /= np.maximum(lengths, 1e-12)
+        old_keys = _corner_keys(mesh) if flip else None
+
     mesh.transform(matrix, shape_keys=True)
-    if matrix.to_3x3().determinant() < 0.0:
+    if flip:
         mesh.flip_normals()
+
+    if custom_normals is not None:
+        if flip:
+            # Put each normal back on the corner it came from: the flip
+            # reorders corners within each face.
+            order = np.argsort(old_keys)
+            positions = np.searchsorted(old_keys[order], _corner_keys(mesh))
+            custom_normals = custom_normals[order[positions]]
+        mesh.normals_split_custom_set(custom_normals)
+
     mesh.update()
 
 
@@ -1715,6 +1763,10 @@ def bake_object_transform(obj):
     reset. The full world 3x3 matrix is applied to the mesh rather than
     decomposed into location, rotation and scale, so shear from a rotated
     child under a non-uniformly scaled parent is kept.
+
+    The baked matrix includes constraints and the current frame's animation.
+    Both are then removed from the object, so the exporter cannot apply them
+    a second time on top of the baked mesh.
 
     Objects that are not meshes cannot hold a baked transform; they are only
     unparented, keeping their world transform.
@@ -1730,14 +1782,23 @@ def bake_object_transform(obj):
 
     try:
         # matrix_basis includes the delta transforms; matrix_world adds the
-        # parent's, but is only needed (and only trusted) when parented.
+        # parent's and the constraints', but is only needed (and only
+        # trusted) when the object is parented or constrained.
         world = (
-            obj.matrix_world.copy() if obj.parent is not None
+            obj.matrix_world.copy()
+            if obj.parent is not None or len(obj.constraints) > 0
             else obj.matrix_basis.copy()
         )
 
         obj.parent = None
         obj.matrix_parent_inverse = Matrix.Identity(4)
+
+        # The world matrix above already holds the constraints' effect and
+        # the animated transform at the current frame. Left on the copy,
+        # the exporter would evaluate them again (FBX bakes animation by
+        # default) on top of the baked mesh.
+        obj.constraints.clear()
+        obj.animation_data_clear()
 
         # Reset every transform channel, including the ones matrix_basis
         # reads but the current rotation mode does not show, so none of them
@@ -3807,15 +3868,16 @@ class MESH_OT_batch_export(Operator):
                     # LOD0: Create base copy with all processing
                     lod_obj, temp_metaball_mesh = create_export_copy(obj, context)
 
+                    # Apply modifiers before setup bakes the transform, so they
+                    # evaluate in the object's own local space, as in the viewport.
+                    apply_mesh_modifiers(
+                        lod_obj, scene_props.mesh_export_apply_modifiers
+                    )
+
                     # Setup object (naming, location, scale). This path exports
                     # directly below and keeps the FBX exporter's own space bake.
                     (lod_obj_name, base_name, export_scale) = setup_export_object(
                         lod_obj, obj.name, scene_props, lod_level
-                    )
-
-                    # Apply modifiers if needed
-                    apply_mesh_modifiers(
-                        lod_obj, scene_props.mesh_export_apply_modifiers
                     )
 
                     # Triangulate if needed
@@ -3909,6 +3971,13 @@ class MESH_OT_batch_export(Operator):
             # Determine object types based on whether we have empties
             fbx_object_types = {"MESH", "EMPTY"} if temp_empties else {"MESH", "EMPTY"}
 
+            # Resolve a degenerate forward/up pair the same way as the
+            # per-object FBX export, so both write the same axis header.
+            fbx_forward, fbx_up = resolve_fbx_axes(
+                scene_props.mesh_export_coord_forward,
+                scene_props.mesh_export_coord_up,
+            )
+
             # Export FBX with hierarchy
             try:
                 bpy.ops.export_scene.fbx(
@@ -3922,8 +3991,8 @@ class MESH_OT_batch_export(Operator):
                     global_scale=export_scale / METERS_TO_CENTIMETERS,
                     apply_unit_scale=False,
                     apply_scale_options="FBX_SCALE_NONE",
-                    axis_forward=scene_props.mesh_export_coord_forward,
-                    axis_up=scene_props.mesh_export_coord_up,
+                    axis_forward=fbx_forward,
+                    axis_up=fbx_up,
                     # Bake axis conversion into geometry so it survives re-import
                     # (Blender T95408) - matches the per-object FBX export above.
                     bake_space_transform=True,
@@ -4018,11 +4087,13 @@ class MESH_OT_batch_export(Operator):
                         lod_obj, temp_metaball_mesh = create_export_copy(
                             original_obj, context
                         )
-                        (lod_obj_name, base_name, export_scale) = setup_export_object(
-                            lod_obj, original_obj.name, scene_props, lod_level
-                        )
+                        # Apply modifiers before setup bakes the transform, so they
+                        # evaluate in the object's own local space, as in the viewport.
                         apply_mesh_modifiers(
                             lod_obj, scene_props.mesh_export_apply_modifiers
+                        )
+                        (lod_obj_name, base_name, export_scale) = setup_export_object(
+                            lod_obj, original_obj.name, scene_props, lod_level
                         )
                         base_lod_obj = lod_obj
                     else:
@@ -4115,10 +4186,12 @@ class MESH_OT_batch_export(Operator):
 
             # Use context manager for the export object
             with temporary_object(export_obj, export_obj_name) as obj:
+                # Apply modifiers before setup bakes the transform, so they
+                # evaluate in the object's own local space, as in the viewport.
+                apply_mesh_modifiers(obj, scene_props.mesh_export_apply_modifiers)
                 (export_obj_name, base_name, export_scale) = setup_export_object(
                     obj, original_obj.name, scene_props
                 )
-                apply_mesh_modifiers(obj, scene_props.mesh_export_apply_modifiers)
 
                 if scene_props.mesh_export_tri:
                     triangulate_mesh(
@@ -4257,6 +4330,12 @@ class MESH_OT_batch_export(Operator):
                     if temp_metaball_mesh:
                         temp_metaball_meshes.append(temp_metaball_mesh)
 
+                    # Apply modifiers before setup bakes the transform, so they
+                    # evaluate in the object's own local space, as in the viewport.
+                    apply_mesh_modifiers(
+                        export_obj, scene_props.mesh_export_apply_modifiers
+                    )
+
                     # Process the base object (LOD0 or single export)
                     # Skip zero location for batch to preserve spatial relationships
                     (export_obj_name, base_name, export_scale) = setup_export_object(
@@ -4270,11 +4349,6 @@ class MESH_OT_batch_export(Operator):
                     # (all objects use same scene_props settings)
                     if idx == 0:
                         batch_export_scale = export_scale
-
-                    # Apply modifiers
-                    apply_mesh_modifiers(
-                        export_obj, scene_props.mesh_export_apply_modifiers
-                    )
 
                     # Triangulate if needed
                     if scene_props.mesh_export_tri:
