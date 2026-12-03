@@ -127,26 +127,6 @@ class ExportFormatError(MeshExportError):
 
 
 @contextlib.contextmanager
-def temporary_object(
-    obj: Optional[Object], name: Optional[str] = None
-) -> Iterator[Optional[Object]]:
-    """Context manager for temporary objects that ensures cleanup.
-
-    Args:
-        obj: The Blender object to manage
-        name: Name identifier for diagnostics (uses obj.name if not provided)
-
-    Yields:
-        The object
-    """
-    obj_name = name or (obj.name if obj else "unknown")
-    try:
-        yield obj
-    finally:
-        cleanup_object(obj, obj_name)
-
-
-@contextlib.contextmanager
 def temporary_image_file(filepath: str) -> Iterator[str]:
     """Context manager for temporary image files that ensures cleanup.
 
@@ -2438,16 +2418,12 @@ def calculate_progressive_ratio(target_ratio, previous_ratio):
     return target_ratio / previous_ratio
 
 
-def cleanup_object(obj, obj_name_for_log):
+def cleanup_object(obj):
     """
-    Removes the specified object, handling potential errors.
+    Removes the specified object, and its mesh data if nothing else uses it.
 
     Args:
         obj (bpy.types.Object): The object to clean up.
-        obj_name_for_log (str): The name to log for the object.
-
-    Returns:
-        None
     """
     if not obj:
         return
@@ -2468,6 +2444,151 @@ def cleanup_object(obj, obj_name_for_log):
 
     except (ReferenceError, RuntimeError):
         pass
+
+
+def lod_ratios(scene_props) -> List[float]:
+    """Return the decimation ratio of each additional LOD (LOD1 onwards).
+
+    Each ratio is relative to the full-density mesh.
+    """
+    ratios = [
+        scene_props.mesh_export_lod_ratio_01,
+        scene_props.mesh_export_lod_ratio_02,
+        scene_props.mesh_export_lod_ratio_03,
+        scene_props.mesh_export_lod_ratio_04,
+    ]
+    return ratios[: scene_props.mesh_export_lod_count]
+
+
+def make_lod_object(obj, base_name, lod_level, ratio, scene_props, context=None):
+    """Turn an export object into a LOD level by renaming and decimating it.
+
+    Only the name and the mesh density change: the object already carries
+    the transform, scale and triangulation of the LOD it was made from.
+
+    Args:
+        obj (bpy.types.Object): The object to make the LOD from.
+        base_name (str): The export base name, without a LOD suffix.
+        lod_level (int): The level being made (1 or higher).
+        ratio (float): Decimation ratio relative to ``obj`` as it is now.
+        scene_props: Scene properties containing the LOD settings.
+        context (bpy.context, optional): When given, ``obj`` is left alone
+            and a copy linked to the context's collection is decimated
+            instead. Without it, ``obj`` itself is decimated in place.
+
+    Returns:
+        tuple: (lod_object, export_name)
+
+    Raises:
+        RuntimeError: If decimation fails. A copy made here is removed.
+    """
+    lod_obj = obj
+    if context is not None:
+        lod_obj = obj.copy()
+        lod_obj.data = obj.data.copy()
+        context.collection.objects.link(lod_obj)
+
+    try:
+        name = rename_lod_object(lod_obj, base_name, lod_level)
+        apply_decimate_modifier(
+            lod_obj,
+            ratio,
+            scene_props.mesh_export_lod_type,
+            scene_props.mesh_export_lod_symmetry_axis,
+            scene_props.mesh_export_lod_symmetry,
+        )
+    except Exception:
+        if lod_obj is not obj:
+            cleanup_object(lod_obj)
+        raise
+
+    return lod_obj, name
+
+
+class ExportItem:
+    """The temporary objects made to export one source object.
+
+    Every export mode builds these the same way and differs only in how
+    the objects are written to files.
+    """
+
+    def __init__(self, source):
+        self.source = source  # The user's object; never modified
+        self.obj = None  # The export copy (LOD0 when LODs are made)
+        self.name = None  # Export name of obj
+        self.base_name = None  # Export name without any LOD suffix
+        self.export_scale = 1.0  # Scale still to be applied by the exporter
+        self.empties = []  # Attachment and slot empties, children of obj
+        self.collisions = []  # Collision mesh copies, children of obj
+        self.lods = []  # Separate LOD1+ objects, when the mode needs them
+        self.extras = []  # Other temporaries (metaball mesh, LodGroup parent)
+
+    @property
+    def children(self):
+        """The objects exported alongside obj as its children."""
+        return self.empties + self.collisions
+
+    @property
+    def export_objects(self):
+        """Every object of this item that is written to a file."""
+        objects = [self.obj] if self.obj else []
+        return objects + self.children + self.lods
+
+    def cleanup(self):
+        """Remove every temporary object, leaving the source untouched."""
+        for obj in self.export_objects + self.extras:
+            cleanup_object(obj)
+        self.obj = None
+        self.empties, self.collisions, self.lods, self.extras = [], [], [], []
+
+
+def attach_export_children(item, context, scene_props):
+    """Add the source's attachment empties, slot empties and collision
+    meshes to an export item, as children of its export copy.
+
+    Only FBX and glTF keep the node hierarchy these rely on, so callers
+    skip this for the other formats.
+    """
+    source, parent = item.source, item.obj
+    convention = resolve_naming(scene_props)[2]
+
+    for empty in get_attachment_empties(source, scene_props):
+        item.empties.append(
+            copy_empty_for_export(
+                empty, parent, context, convention, source_obj=source
+            )
+        )
+
+    slot_empties = create_slot_empties(source, scene_props, context)
+    item.empties.extend(slot_empties)
+    for slot_empty in slot_empties:
+        attach_export_child(
+            slot_empty, parent, source, slot_empty.matrix_world.copy()
+        )
+
+    collisions = get_collision_meshes(source, scene_props)
+    for index, (collision_obj, shape) in enumerate(collisions):
+        item.collisions.append(
+            copy_collision_for_export(
+                collision_obj,
+                parent,
+                item.base_name,
+                shape,
+                index,
+                context,
+                scene_props,
+                source_obj=source,
+            )
+        )
+
+
+def select_only(context, objects, active):
+    """Make ``objects`` the whole selection, with ``active`` active."""
+    for obj in list(context.selected_objects):
+        obj.select_set(False)
+    for obj in objects:
+        obj.select_set(True)
+    context.view_layer.objects.active = active
 
 
 # --- Preset System Helper Functions ---
@@ -3245,136 +3366,93 @@ class MESH_OT_batch_export(Operator):
 
         return objects_to_export, export_base_path, hierarchy_mode
 
+    def _prepare_item(
+        self, original_obj, context, scene_props, lod_level=None,
+        skip_zero_location=False,
+    ):
+        """Make the export copy of an object: every mode starts here.
+
+        The copy has its modifiers applied, is named, has its transform
+        baked and is triangulated, in that order. Modifiers go first so they
+        evaluate in the object's own local space, as in the viewport.
+
+        Args:
+            original_obj: The user's object
+            context: Blender context
+            scene_props: Export settings from scene properties
+            lod_level: LOD level to name the copy for, or None
+            skip_zero_location: Keep the copy's location even when Zero
+                Location is on (combined exports keep objects in place)
+
+        Returns:
+            ExportItem: Holds the copy; the caller must call cleanup() on it.
+        """
+        item = ExportItem(original_obj)
+        try:
+            item.obj, temp_metaball_mesh = create_export_copy(original_obj, context)
+            if temp_metaball_mesh:
+                item.extras.append(temp_metaball_mesh)
+
+            self._apply_modifiers(item.obj, original_obj.name, scene_props)
+            item.name, item.base_name, item.export_scale = setup_export_object(
+                item.obj,
+                original_obj.name,
+                scene_props,
+                lod_level,
+                skip_zero_location=skip_zero_location,
+            )
+
+            if scene_props.mesh_export_tri:
+                triangulate_mesh(
+                    item.obj,
+                    scene_props.mesh_export_tri_method,
+                    scene_props.mesh_export_keep_normals,
+                )
+        except Exception:
+            item.cleanup()
+            raise
+        return item
+
     def _process_object_hierarchy_export(
         self, obj, context, scene_props, export_base_path
     ):
-        """Process individual object hierarchy export with LODs.
+        """Export an object and its LODs as one FBX with a LodGroup parent.
 
         Returns:
             tuple: (success_count, failed_list)
         """
         successful_exports = 0
         failed_exports = []
-        temp_metaball_mesh = None
-        temp_empties = []  # Track temporary empties for cleanup
-        lod_objects = []
-        parent_empty = None
+        item = None
 
         try:
-            # Get LOD ratios
-            lod_ratios_prop = [
-                scene_props.mesh_export_lod_ratio_01,
-                scene_props.mesh_export_lod_ratio_02,
-                scene_props.mesh_export_lod_ratio_03,
-                scene_props.mesh_export_lod_ratio_04,
-            ]
-            ratios = [1.0] + lod_ratios_prop[: scene_props.mesh_export_lod_count]
+            item = self._prepare_item(obj, context, scene_props, lod_level=0)
 
-            # Create all LOD objects
-            base_lod_obj = None
+            # Each LOD is decimated from the full-density LOD0 copy, so the
+            # absolute ratio is used rather than a progressive one.
+            for lod_level, ratio in enumerate(lod_ratios(scene_props), start=1):
+                lod_obj, _ = make_lod_object(
+                    item.obj, item.base_name, lod_level, ratio, scene_props, context
+                )
+                item.lods.append(lod_obj)
 
-            for lod_level, target_ratio in enumerate(ratios):
-                if lod_level == 0:
-                    # LOD0: Create base copy with all processing
-                    lod_obj, temp_metaball_mesh = create_export_copy(obj, context)
-
-                    # Apply modifiers before setup bakes the transform, so they
-                    # evaluate in the object's own local space, as in the viewport.
-                    self._apply_modifiers(lod_obj, obj.name, scene_props)
-
-                    # Setup object (naming, location, scale). This path exports
-                    # directly below and keeps the FBX exporter's own space bake.
-                    (lod_obj_name, base_name, export_scale) = setup_export_object(
-                        lod_obj, obj.name, scene_props, lod_level
-                    )
-
-                    # Triangulate if needed
-                    if scene_props.mesh_export_tri:
-                        method = scene_props.mesh_export_tri_method
-                        k_nrms = scene_props.mesh_export_keep_normals
-                        triangulate_mesh(lod_obj, method, k_nrms)
-
-                    base_lod_obj = lod_obj
-                else:
-                    # LOD1+: Create copy and apply progressive decimation
-
-                    # Create a copy of the base LOD
-                    lod_obj = base_lod_obj.copy()
-                    lod_obj.data = base_lod_obj.data.copy()
-                    context.collection.objects.link(lod_obj)
-
-                    # Only rename for the LOD level: the copy already carries
-                    # LOD0's scale, rotation and location.
-                    rename_lod_object(lod_obj, base_name, lod_level)
-
-                    # Apply decimation via the shared helper so the
-                    # COLLAPSE-only ratio guard and symmetry handling stay
-                    # consistent with the other LOD paths. Pass the absolute
-                    # target_ratio: each hierarchy LOD is decimated from the
-                    # full-density base copy, not progressively from the
-                    # previous LOD.
-                    apply_decimate_modifier(
-                        lod_obj,
-                        target_ratio,
-                        scene_props.mesh_export_lod_type,
-                        scene_props.mesh_export_lod_symmetry_axis,
-                        scene_props.mesh_export_lod_symmetry,
-                    )
-
-                lod_objects.append(lod_obj)
-
-            # Create hierarchy structure (base_lod_obj is LOD0, first in list).
             # Use base_name (prefix/convention applied) so the LodGroup node -
             # and therefore the imported engine asset - carries the prefix.
             parent_empty = create_lod_hierarchy(
-                lod_objects[0], lod_objects[1:], base_name, context
+                item.obj, item.lods, item.base_name, context
+            )
+            item.extras.append(parent_empty)
+
+            # Attachment empties, slots and collisions are parented to LOD0
+            attach_export_children(item, context, scene_props)
+
+            # base_name includes prefix/suffix but not the LOD suffix
+            export_path = os.path.join(
+                export_base_path, f"{item.base_name}_LODGroup.fbx"
             )
 
-            # Handle attachment empties - parent to LOD0
-            convention = resolve_naming(scene_props)[2]
-            attachment_empties = get_attachment_empties(obj, scene_props)
-            for empty in attachment_empties:
-                empty_copy = copy_empty_for_export(
-                    empty, lod_objects[0], context, convention, source_obj=obj
-                )
-                temp_empties.append(empty_copy)
-
-            # Create slot empties if enabled - parent to LOD0
-            slot_empties = create_slot_empties(obj, scene_props, context)
-            for slot_empty in slot_empties:
-                attach_export_child(
-                    slot_empty, lod_objects[0], obj, slot_empty.matrix_world.copy()
-                )
-                temp_empties.append(slot_empty)
-
-            # Handle collision meshes - parent to LOD0 (tracked in temp_empties
-            # so they're selected for the inline FBX export below)
-            collisions = get_collision_meshes(obj, scene_props)
-            for idx, (collision_obj, shape) in enumerate(collisions):
-                collision_copy = copy_collision_for_export(
-                    collision_obj,
-                    lod_objects[0],
-                    base_name,
-                    shape,
-                    idx,
-                    context,
-                    scene_props,
-                    source_obj=obj,
-                )
-                temp_empties.append(collision_copy)
-
-            # Export the hierarchy as FBX
-            # Use base_name which includes prefix/suffix but not LOD suffix
-            export_path = os.path.join(export_base_path, f"{base_name}_LODGroup.fbx")
-
-            # Select all LOD objects, parent, and empties for export
-            bpy.ops.object.select_all(action="DESELECT")
-            parent_empty.select_set(True)
-            for lod_obj in lod_objects:
-                lod_obj.select_set(True)
-            for temp_empty in temp_empties:
-                temp_empty.select_set(True)
-            context.view_layer.objects.active = parent_empty
+            export_objects = [parent_empty] + item.export_objects
+            select_only(context, export_objects, active=parent_empty)
 
             # The LodGroup parent is an empty, so empties are always exported
             fbx_object_types = {"MESH", "EMPTY"}
@@ -3388,9 +3466,7 @@ class MESH_OT_batch_export(Operator):
 
             # Export FBX with hierarchy, with every node carrying its exact name
             try:
-                with exact_export_names(
-                    [parent_empty] + lod_objects + temp_empties
-                ):
+                with exact_export_names(export_objects):
                     bpy.ops.export_scene.fbx(
                         filepath=export_path,
                         use_selection=True,
@@ -3399,7 +3475,7 @@ class MESH_OT_batch_export(Operator):
                         # correct scale (issue #9). export_scale already carries the
                         # units conversion from setup_export_object; divide by
                         # METERS_TO_CENTIMETERS to cancel the exporter's forced x100.
-                        global_scale=export_scale / METERS_TO_CENTIMETERS,
+                        global_scale=item.export_scale / METERS_TO_CENTIMETERS,
                         apply_unit_scale=False,
                         apply_scale_options="FBX_SCALE_NONE",
                         axis_forward=fbx_forward,
@@ -3422,7 +3498,7 @@ class MESH_OT_batch_export(Operator):
                         else "AUTO",
                         embed_textures=scene_props.mesh_export_embed_textures,
                     )
-                successful_exports = len(lod_objects)  # All LODs including base
+                successful_exports = 1 + len(item.lods)  # All LODs including base
             except Exception as e:
                 failed_exports.append((obj.name, f"export failed: {describe_error(e)}"))
 
@@ -3430,258 +3506,97 @@ class MESH_OT_batch_export(Operator):
             failed_exports.append((obj.name, describe_error(e)))
 
         finally:
-            # Clean up temporary empties
-            for temp_empty in temp_empties:
-                cleanup_object(
-                    temp_empty, temp_empty.name if temp_empty else "temp_empty"
-                )
-
-            # Clean up temporary objects
-            if parent_empty:
-                try:
-                    bpy.data.objects.remove(parent_empty, do_unlink=True)
-                except (ReferenceError, RuntimeError):
-                    pass
-
-            for lod_obj in lod_objects:
-                try:
-                    bpy.data.objects.remove(lod_obj, do_unlink=True)
-                except (ReferenceError, RuntimeError):
-                    pass
-
-            # Clean up temporary metaball mesh if it exists
-            if temp_metaball_mesh:
-                try:
-                    # temp_metaball_mesh is an Object, we need to remove
-                    # both object and mesh data
-                    mesh_data = temp_metaball_mesh.data
-                    bpy.data.objects.remove(temp_metaball_mesh, do_unlink=True)
-                    if mesh_data:
-                        bpy.data.meshes.remove(mesh_data, do_unlink=True)
-                except (ReferenceError, RuntimeError):
-                    pass
+            if item:
+                item.cleanup()
 
         return successful_exports, failed_exports
 
     def _process_lod_export(self, original_obj, context, scene_props, export_base_path):
-        """Process LOD export for a single object.
+        """Export an object and its LODs as one file per LOD level.
 
         Returns:
             tuple: (success_count, failed_list)
         """
-
-        # Get LOD ratios
-        lod_ratios_prop = [
-            scene_props.mesh_export_lod_ratio_01,
-            scene_props.mesh_export_lod_ratio_02,
-            scene_props.mesh_export_lod_ratio_03,
-            scene_props.mesh_export_lod_ratio_04,
-        ]
-        ratios = [1.0] + lod_ratios_prop[: scene_props.mesh_export_lod_count]
-
-        # Initialise tracking variables
         successful_exports = 0
         failed_exports = []
-        base_lod_obj = None
-        previous_ratio = 1.0
-        base_name = None
-        temp_metaball_mesh = None
+        item = None
+        lod_level = 0
 
         try:
-            for lod_level, target_ratio in enumerate(ratios):
-                lod_obj = None
-                lod_obj_name = None
+            item = self._prepare_item(original_obj, context, scene_props, lod_level=0)
+            lod_name = item.name
+            previous_ratio = 1.0
 
-                try:
-                    if lod_level == 0:
-                        # LOD0: Create base copy with modifiers applied
-                        lod_obj, temp_metaball_mesh = create_export_copy(
-                            original_obj, context
-                        )
-                        # Apply modifiers before setup bakes the transform, so they
-                        # evaluate in the object's own local space, as in the viewport.
-                        self._apply_modifiers(lod_obj, original_obj.name, scene_props)
-                        (lod_obj_name, base_name, export_scale) = setup_export_object(
-                            lod_obj, original_obj.name, scene_props, lod_level
-                        )
-                        base_lod_obj = lod_obj
-                    else:
-                        # LOD1+: Reuse previous LOD with progressive decimation
-                        if base_lod_obj is None:
-                            raise RuntimeError("Base LOD object lost, cannot continue")
-
-
-                        # Calculate progressive ratio
-                        progressive_ratio = calculate_progressive_ratio(
-                            target_ratio, previous_ratio
-                        )
-
-                        # Rename for current LOD only. LOD0 already applied the
-                        # scale and rotation to this object, and
-                        # export_scale still holds LOD0's value.
-                        lod_obj_name = rename_lod_object(
-                            base_lod_obj, base_name, lod_level
-                        )
-
-                        # Apply progressive decimation
-                        apply_decimate_modifier(
-                            base_lod_obj,
-                            progressive_ratio,
-                            scene_props.mesh_export_lod_type,
-                            scene_props.mesh_export_lod_symmetry_axis,
-                            scene_props.mesh_export_lod_symmetry,
-                        )
-                        lod_obj = base_lod_obj
-
-                    # Triangulate if needed (applies to all LODs)
-                    if scene_props.mesh_export_tri and lod_level == 0:
-                        method = scene_props.mesh_export_tri_method
-                        k_nrms = scene_props.mesh_export_keep_normals
-                        triangulate_mesh(lod_obj, method, k_nrms)
-
-                    # Export current LOD
-                    lod_file_path = os.path.join(export_base_path, lod_obj_name)
-                    export_object(
-                        lod_obj,
-                        lod_file_path,
+            for lod_level, target_ratio in enumerate([1.0] + lod_ratios(scene_props)):
+                if lod_level > 0:
+                    # Decimate the same object further for each level: only
+                    # one copy of the mesh is ever held. The ratio is
+                    # therefore relative to the previous level.
+                    _, lod_name = make_lod_object(
+                        item.obj,
+                        item.base_name,
+                        lod_level,
+                        calculate_progressive_ratio(target_ratio, previous_ratio),
                         scene_props,
-                        export_scale,
-                        lod_level=lod_level,
                     )
-                    successful_exports += 1
 
-                    # Update previous ratio for next iteration
-                    previous_ratio = target_ratio
+                export_object(
+                    item.obj,
+                    os.path.join(export_base_path, lod_name),
+                    scene_props,
+                    item.export_scale,
+                    lod_level=lod_level,
+                )
+                successful_exports += 1
+                previous_ratio = target_ratio
 
-                except Exception as lod_e:
-                    failed_exports.append(
-                        (
-                            original_obj.name,
-                            f"LOD{lod_level:02d}: {describe_error(lod_e)}",
-                        )
-                    )
-                    # Break the loop on error since subsequent LODs depend on previous
-                    break
+        except Exception as lod_e:
+            # Later LODs are made from this one, so stop at the first failure
+            failed_exports.append(
+                (original_obj.name, f"LOD{lod_level:02d}: {describe_error(lod_e)}")
+            )
 
         finally:
-            # Cleanup resources
-            if base_lod_obj:
-                cleanup_object(base_lod_obj, "base_lod_object")
-            if temp_metaball_mesh:
-                cleanup_object(temp_metaball_mesh, "temp_metaball_mesh")
+            if item:
+                item.cleanup()
 
         return successful_exports, failed_exports
 
     def _process_single_export(
         self, original_obj, context, scene_props, export_base_path
     ):
-        """Process non-LOD export for a single object.
+        """Export an object, without LODs, as its own file.
 
         Returns:
             tuple: (success_count, failed_list)
         """
-        export_obj = None
-        export_obj_name = None
-        temp_metaball_mesh = None
-        temp_empties = []  # Track temporary empties for cleanup
-        temp_collisions = []  # Track temporary collision copies for cleanup
+        item = None
 
         try:
-            export_obj, temp_metaball_mesh = create_export_copy(original_obj, context)
+            item = self._prepare_item(original_obj, context, scene_props)
 
-            # Use context manager for the export object
-            with temporary_object(export_obj, export_obj_name) as obj:
-                # Apply modifiers before setup bakes the transform, so they
-                # evaluate in the object's own local space, as in the viewport.
-                self._apply_modifiers(obj, original_obj.name, scene_props)
-                (export_obj_name, base_name, export_scale) = setup_export_object(
-                    obj, original_obj.name, scene_props
-                )
+            # Only FBX and glTF carry the hierarchy attachments rely on
+            if scene_props.mesh_export_format in ("FBX", "GLTF"):
+                attach_export_children(item, context, scene_props)
 
-                if scene_props.mesh_export_tri:
-                    triangulate_mesh(
-                        obj,
-                        scene_props.mesh_export_tri_method,
-                        scene_props.mesh_export_keep_normals,
-                    )
-
-                # Handle attachment empties (only for FBX and glTF)
-                include_empties = False
-                if scene_props.mesh_export_format in ("FBX", "GLTF"):
-                    # Get attachment empties from original object
-                    attachment_empties = get_attachment_empties(
-                        original_obj, scene_props
-                    )
-                    convention = resolve_naming(scene_props)[2]
-
-                    # Copy each attachment empty and parent to export object
-                    for empty in attachment_empties:
-                        empty_copy = copy_empty_for_export(
-                            empty, obj, context, convention,
-                            source_obj=original_obj,
-                        )
-                        temp_empties.append(empty_copy)
-
-                    # Create slot empties if enabled
-                    slot_empties = create_slot_empties(
-                        original_obj, scene_props, context
-                    )
-                    for slot_empty in slot_empties:
-                        # Parent slot empties to export object
-                        attach_export_child(
-                            slot_empty, obj, original_obj,
-                            slot_empty.matrix_world.copy(),
-                        )
-                        temp_empties.append(slot_empty)
-
-                    include_empties = len(temp_empties) > 0
-
-                    # Copy each collision mesh and parent to the export object
-                    collisions = get_collision_meshes(original_obj, scene_props)
-                    for idx, (collision_obj, shape) in enumerate(collisions):
-                        collision_copy = copy_collision_for_export(
-                            collision_obj,
-                            obj,
-                            base_name,
-                            shape,
-                            idx,
-                            context,
-                            scene_props,
-                            source_obj=original_obj,
-                        )
-                        temp_collisions.append(collision_copy)
-
-                file_path = os.path.join(export_base_path, base_name)
-                # Pass empties/collisions as extra objects so they're selected
-                # alongside the mesh (temp_selection_context selects exactly these).
-                extra_objects = temp_empties + temp_collisions
-                export_object(
-                    obj,
-                    file_path,
-                    scene_props,
-                    export_scale,
-                    include_empties=include_empties,
-                    extra_objects=extra_objects,
-                )
-                return 1, []
+            # Pass empties/collisions as extra objects so they're selected
+            # alongside the mesh (temp_selection_context selects exactly these).
+            export_object(
+                item.obj,
+                os.path.join(export_base_path, item.base_name),
+                scene_props,
+                item.export_scale,
+                include_empties=bool(item.empties),
+                extra_objects=item.children,
+            )
+            return 1, []
 
         except Exception as e:
             return 0, [(original_obj.name, describe_error(e))]
+
         finally:
-            # Cleanup temporary empties
-            for temp_empty in temp_empties:
-                cleanup_object(
-                    temp_empty, temp_empty.name if temp_empty else "temp_empty"
-                )
-            # Cleanup temporary collision copies
-            for temp_collision in temp_collisions:
-                cleanup_object(
-                    temp_collision,
-                    temp_collision.name if temp_collision else "temp_collision",
-                )
-            # Cleanup temp metaball mesh if exists
-            if temp_metaball_mesh:
-                cleanup_object(temp_metaball_mesh, "temp_metaball_mesh")
+            if item:
+                item.cleanup()
 
     def _process_batch_gltf_export(
         self,
@@ -3707,179 +3622,30 @@ class MESH_OT_batch_export(Operator):
         Returns:
             tuple: (success_count, failed_list)
         """
-        # Track all processed objects and temporary resources
-        processed_objects = []  # Objects to include in final export
-        temp_objects = []  # All temporary objects for cleanup
-        temp_metaball_meshes = []  # Temporary metaball meshes
-        temp_empties = []  # Temporary empties for cleanup
+        items = []
         failed_objects = []
-        batch_export_scale = (
-            1.0  # Track scale from first object (all use same scene_props)
-        )
-        has_empties = False  # Track whether we have any empties to export
 
         try:
-            convention = resolve_naming(scene_props)[2]
-
-            # Process each object
-            for idx, original_obj in enumerate(objects_to_export):
+            for original_obj in objects_to_export:
                 try:
-
-                    # Create export copy
-                    export_obj, temp_metaball_mesh = create_export_copy(
-                        original_obj, context
+                    # Keep each object's location, so the objects stay in
+                    # place relative to one another in the combined file
+                    item = self._prepare_item(
+                        original_obj, context, scene_props, skip_zero_location=True
                     )
-                    if temp_metaball_mesh:
-                        temp_metaball_meshes.append(temp_metaball_mesh)
+                    items.append(item)
 
-                    # Apply modifiers before setup bakes the transform, so they
-                    # evaluate in the object's own local space, as in the viewport.
-                    self._apply_modifiers(export_obj, original_obj.name, scene_props)
+                    attach_export_children(item, context, scene_props)
 
-                    # Process the base object (LOD0 or single export)
-                    # Skip zero location for batch to preserve spatial relationships
-                    (export_obj_name, base_name, export_scale) = setup_export_object(
-                        export_obj,
-                        original_obj.name,
-                        scene_props,
-                        skip_zero_location=True,
-                    )
-
-                    # Track scale from first object
-                    # (all objects use same scene_props settings)
-                    if idx == 0:
-                        batch_export_scale = export_scale
-
-                    # Triangulate if needed
-                    if scene_props.mesh_export_tri:
-                        triangulate_mesh(
-                            export_obj,
-                            scene_props.mesh_export_tri_method,
-                            scene_props.mesh_export_keep_normals,
-                        )
-
-                    # Add to processed list and track for cleanup
-                    processed_objects.append(export_obj)
-                    temp_objects.append(export_obj)
-
-                    # Handle attachment empties - copy and parent to export object
-                    attachment_empties = get_attachment_empties(
-                        original_obj, scene_props
-                    )
-                    for empty in attachment_empties:
-                        empty_copy = copy_empty_for_export(
-                            empty, export_obj, context, convention,
-                            source_obj=original_obj,
-                        )
-                        temp_empties.append(empty_copy)
-                        processed_objects.append(
-                            empty_copy
-                        )  # Include in export selection
-                        has_empties = True
-
-                    # Create slot empties if enabled - parent to export object
-                    slot_empties = create_slot_empties(
-                        original_obj, scene_props, context
-                    )
-                    for slot_empty in slot_empties:
-                        attach_export_child(
-                            slot_empty, export_obj, original_obj,
-                            slot_empty.matrix_world.copy(),
-                        )
-                        temp_empties.append(slot_empty)
-                        processed_objects.append(
-                            slot_empty
-                        )  # Include in export selection
-                        has_empties = True
-
-                    # Handle collision meshes - copy and parent to export object
-                    collisions = get_collision_meshes(original_obj, scene_props)
-                    for idx, (collision_obj, shape) in enumerate(collisions):
-                        collision_copy = copy_collision_for_export(
-                            collision_obj,
-                            export_obj,
-                            base_name,
-                            shape,
-                            idx,
-                            context,
-                            scene_props,
-                            source_obj=original_obj,
-                        )
-                        temp_objects.append(collision_copy)
-                        processed_objects.append(
-                            collision_copy
-                        )  # Include in export selection
-
-                    # Handle LOD generation if enabled
                     if scene_props.mesh_export_lod:
-                        lod_count = scene_props.mesh_export_lod_count
-
-                        # Get LOD ratios
-                        lod_ratios = [
-                            scene_props.mesh_export_lod_ratio_01,
-                            scene_props.mesh_export_lod_ratio_02,
-                            scene_props.mesh_export_lod_ratio_03,
-                            scene_props.mesh_export_lod_ratio_04,
-                        ]
-
-                        # Generate LODs using progressive building
-                        base_lod_obj = export_obj
-                        previous_ratio = 1.0
-
-                        for lod_level in range(1, lod_count + 1):
-                            try:
-                                target_ratio = lod_ratios[lod_level - 1]
-
-                                # Create LOD copy from previous LOD
-                                lod_obj = base_lod_obj.copy()
-                                lod_obj.data = base_lod_obj.data.copy()
-                                context.collection.objects.link(lod_obj)
-                                temp_objects.append(lod_obj)
-
-                                # Rename for current LOD
-                                rename_lod_object(lod_obj, base_name, lod_level)
-
-                                # Calculate progressive ratio
-                                if previous_ratio > 0:
-                                    progressive_ratio = target_ratio / previous_ratio
-                                else:
-                                    progressive_ratio = target_ratio
-
-
-                                # Apply decimation
-                                apply_decimate_modifier(
-                                    lod_obj,
-                                    progressive_ratio,
-                                    scene_props.mesh_export_lod_type,
-                                    scene_props.mesh_export_lod_symmetry_axis,
-                                    scene_props.mesh_export_lod_symmetry,
-                                )
-
-                                # Add to processed list
-                                processed_objects.append(lod_obj)
-                                base_lod_obj = lod_obj
-                                previous_ratio = target_ratio
-
-                            except (
-                                ReferenceError,
-                                RuntimeError,
-                                AttributeError,
-                                ValueError,
-                            ) as lod_e:
-                                # Continue with other objects even if
-                                # LOD generation fails
-                                self._warnings.append(
-                                    f"'{original_obj.name}': LOD{lod_level:02d} was "
-                                    f"not generated ({describe_error(lod_e)})"
-                                )
-
+                        self._add_progressive_lods(item, context, scene_props)
 
                 except Exception as obj_e:
-                    failed_objects.append((original_obj.name, describe_error(obj_e)))
                     # Continue processing other objects
+                    failed_objects.append((original_obj.name, describe_error(obj_e)))
 
             # Check if we have any objects to export
-            if not processed_objects:
+            if not items:
                 return 0, failed_objects
 
             # Determine batch filename (with optional user override)
@@ -3888,36 +3654,23 @@ class MESH_OT_batch_export(Operator):
             )
             file_path = os.path.join(export_base_path, batch_filename)
 
-            # Select all processed objects for export
+            # Select everything for the export, with a mesh active
+            export_objects = [obj for item in items for obj in item.export_objects]
+            mesh_objects = [obj for obj in export_objects if obj.type == "MESH"]
+            active = mesh_objects[0] if mesh_objects else export_objects[0]
+            select_only(context, export_objects, active=active)
 
-            # Deselect all first
-            for obj in context.scene.objects:
-                obj.select_set(False)
-
-            # Select all processed objects (meshes and empties)
-            for obj in processed_objects:
-                obj.select_set(True)
-
-            # Set one as active (required for export) - use first mesh object
-            mesh_objects = [obj for obj in processed_objects if obj.type == "MESH"]
-            if mesh_objects:
-                context.view_layer.objects.active = mesh_objects[0]
-            elif processed_objects:
-                context.view_layer.objects.active = processed_objects[0]
-
-            # Export all selected objects as single file
-            # For glTF/USD, scale is already applied to obj.scale
-            # (batch_export_scale will be 1.0). For other formats,
-            # batch_export_scale contains the actual scale to pass to the
-            # exporter. use_existing_selection=True tells export_object to
-            # use the selection we set up above
+            # Export all selected objects as a single file. For glTF the
+            # scale is already applied to each object, so the items' export
+            # scale is 1.0. use_existing_selection=True tells export_object
+            # to use the selection set up above.
             export_object(
-                mesh_objects[0] if mesh_objects else processed_objects[0],
+                active,
                 file_path,
                 scene_props,
-                export_scale=batch_export_scale,
+                export_scale=items[0].export_scale,
                 use_existing_selection=True,
-                include_empties=has_empties,
+                include_empties=any(item.empties for item in items),
             )
             # Count as 1 successful export (the batch file)
             return 1, failed_objects
@@ -3927,19 +3680,38 @@ class MESH_OT_batch_export(Operator):
             return 0, [(obj.name, reason) for obj in objects_to_export]
 
         finally:
-            # Cleanup all temporary objects (includes mesh copies)
-            for temp_obj in temp_objects:
-                cleanup_object(temp_obj, temp_obj.name if temp_obj else "temp_object")
+            for item in items:
+                item.cleanup()
 
-            # Cleanup temporary empties
-            for temp_empty in temp_empties:
-                cleanup_object(
-                    temp_empty, temp_empty.name if temp_empty else "temp_empty"
+    def _add_progressive_lods(self, item, context, scene_props):
+        """Add a separate object for each LOD, each made from the previous.
+
+        A level that fails is skipped with a warning; later levels are then
+        made from the last one that worked.
+        """
+        previous_obj = item.obj
+        previous_ratio = 1.0
+
+        for lod_level, target_ratio in enumerate(lod_ratios(scene_props), start=1):
+            try:
+                lod_obj, _ = make_lod_object(
+                    previous_obj,
+                    item.base_name,
+                    lod_level,
+                    calculate_progressive_ratio(target_ratio, previous_ratio),
+                    scene_props,
+                    context,
                 )
+            except (ReferenceError, RuntimeError, AttributeError, ValueError) as lod_e:
+                self._warnings.append(
+                    f"'{item.source.name}': LOD{lod_level:02d} was "
+                    f"not generated ({describe_error(lod_e)})"
+                )
+                continue
 
-            # Cleanup temp metaball meshes
-            for temp_mesh in temp_metaball_meshes:
-                cleanup_object(temp_mesh, "temp_metaball_mesh")
+            item.lods.append(lod_obj)
+            previous_obj = lod_obj
+            previous_ratio = target_ratio
 
     def _apply_modifiers(self, obj, source_name, scene_props):
         """Apply modifiers to an export copy, noting any that cannot be applied."""
