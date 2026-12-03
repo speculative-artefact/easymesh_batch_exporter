@@ -1697,19 +1697,23 @@ def rename_lod_object(obj, base_name, lod_level):
     return obj.name
 
 
-def _corner_keys(mesh):
-    """Return one key per face corner that identifies its (face, vertex) pair.
+def _flipped_corner_sources(mesh):
+    """Return, for each corner after ``Mesh.flip_normals``, the index of the
+    corner it was before the flip.
 
-    Flipping a face reorders its corners but keeps each face's vertices, so
-    the key finds the same corner before and after a flip.
+    The flip keeps each face's first corner and reverses the rest, so corner
+    ``j`` of a face with ``n`` corners came from corner ``(n - j) % n``. This
+    holds even when a face uses the same vertex more than once.
     """
-    loop_count = len(mesh.loops)
-    vertex_indices = np.empty(loop_count, dtype=np.int64)
-    mesh.loops.foreach_get("vertex_index", vertex_indices)
-    loop_totals = np.empty(len(mesh.polygons), dtype=np.int64)
+    face_count = len(mesh.polygons)
+    loop_starts = np.empty(face_count, dtype=np.int64)
+    mesh.polygons.foreach_get("loop_start", loop_starts)
+    loop_totals = np.empty(face_count, dtype=np.int64)
     mesh.polygons.foreach_get("loop_total", loop_totals)
-    face_indices = np.repeat(np.arange(len(mesh.polygons), dtype=np.int64), loop_totals)
-    return face_indices * len(mesh.vertices) + vertex_indices
+    starts = np.repeat(loop_starts, loop_totals)
+    totals = np.repeat(loop_totals, loop_totals)
+    offsets = np.arange(len(mesh.loops), dtype=np.int64) - starts
+    return starts + (totals - offsets) % totals
 
 
 def _read_corner_normals(mesh):
@@ -1756,7 +1760,6 @@ def transform_mesh_data(mesh, matrix, custom_normals=None):
         custom_normals = custom_normals @ normal_matrix.T
         lengths = np.linalg.norm(custom_normals, axis=1, keepdims=True)
         custom_normals /= np.maximum(lengths, 1e-12)
-        old_keys = _corner_keys(mesh) if flip else None
 
     mesh.transform(matrix, shape_keys=True)
     if flip:
@@ -1766,9 +1769,7 @@ def transform_mesh_data(mesh, matrix, custom_normals=None):
         if flip:
             # Put each normal back on the corner it came from: the flip
             # reorders corners within each face.
-            order = np.argsort(old_keys)
-            positions = np.searchsorted(old_keys[order], _corner_keys(mesh))
-            custom_normals = custom_normals[order[positions]]
+            custom_normals = custom_normals[_flipped_corner_sources(mesh)]
         mesh.normals_split_custom_set(custom_normals)
 
     mesh.update()
