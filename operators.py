@@ -1610,7 +1610,7 @@ def setup_export_object(
         tuple: The final name, base name, and export scale of the object.
     """
     if not obj:
-        return None, None
+        return None, None, 1.0
     try:
         # Remove any existing LOD suffix if re-processing the same object
         if "_LOD" in original_obj_name:
@@ -1638,18 +1638,11 @@ def setup_export_object(
         )
         obj.name = final_name
 
-        # Detach from any parent, keeping the world transform. The parent is
-        # not exported, so its rotation and scale must end up in this object;
-        # leaving it parented would apply them a second time on export.
-        if obj.parent is not None:
-            world_matrix = obj.matrix_world.copy()
-            obj.parent = None
-            obj.matrix_parent_inverse = Matrix.Identity(4)
-            obj.matrix_basis = world_matrix
-
-        # Bake rotation and scale into the mesh so the object's axes line up
-        # with the world (location is handled below)
-        apply_transforms(obj, apply_rotation=True, apply_scale=True)
+        # Detach from any parent and bake the world rotation, scale and shear
+        # into the mesh, so the object's axes line up with the world. The
+        # parent is not exported; leaving it parented would apply its
+        # transform a second time on export. Location is handled below.
+        bake_object_transform(obj)
 
         # Zero location if specified in scene properties
         # Skip for batch exports to preserve spatial relationships
@@ -1696,86 +1689,91 @@ def rename_lod_object(obj, base_name, lod_level):
     return obj.name
 
 
-def apply_transforms(
-    obj, apply_location=False, apply_rotation=False, apply_scale=False
-):
-    """
-    Applies specified transforms to the object using direct matrix manipulation.
+def transform_mesh_data(mesh, matrix):
+    """Transform a mesh's vertices and shape keys by ``matrix``.
 
-    This function uses direct mesh data manipulation instead of operators to avoid
-    context-related crashes when processing objects from different collections.
+    ``Mesh.transform`` leaves the face winding alone, so a mirroring matrix
+    (negative determinant) would turn the mesh inside out. In that case the
+    faces are flipped as well, as Blender's own Apply Transform does.
 
     Args:
-        obj (bpy.types.Object): The object to apply transforms to.
-        apply_location (bool): Whether to apply location transforms.
-        apply_rotation (bool): Whether to apply rotation transforms.
-        apply_scale (bool): Whether to apply scale transforms.
+        mesh (bpy.types.Mesh): The mesh to transform.
+        matrix (mathutils.Matrix): 4x4 transform matrix.
+    """
+    mesh.transform(matrix, shape_keys=True)
+    if matrix.to_3x3().determinant() < 0.0:
+        mesh.flip_normals()
+    mesh.update()
 
-    Returns:
-        None
+
+def bake_object_transform(obj):
+    """Unparent an object and bake its world rotation, scale and shear into
+    its mesh.
+
+    Afterwards the object keeps only its world location: it has no parent,
+    and its rotation (in every rotation mode), scale and delta transforms are
+    reset. The full world 3x3 matrix is applied to the mesh rather than
+    decomposed into location, rotation and scale, so shear from a rotated
+    child under a non-uniformly scaled parent is kept.
+
+    Objects that are not meshes cannot hold a baked transform; they are only
+    unparented, keeping their world transform.
+
+    Args:
+        obj (bpy.types.Object): The object to bake.
 
     Raises:
-        RuntimeError: If transform application fails
+        RuntimeError: If the transform cannot be applied.
     """
     if not obj:
         return
 
-    if not obj.data or obj.type != "MESH":
-        return
-
-    if not (apply_location or apply_rotation or apply_scale):
-        return
-
-    transforms_to_apply = []
-    if apply_location:
-        transforms_to_apply.append("location")
-    if apply_rotation:
-        transforms_to_apply.append("rotation")
-    if apply_scale:
-        transforms_to_apply.append("scale")
-
-
     try:
-        # Decompose the object's own (local) transform. matrix_world would
-        # include any parent's transform, which is not reset below, and may
-        # be stale until the next depsgraph update.
-        loc, rot, scale = obj.matrix_basis.decompose()
+        # matrix_basis includes the delta transforms; matrix_world adds the
+        # parent's, but is only needed (and only trusted) when parented.
+        world = (
+            obj.matrix_world.copy() if obj.parent is not None
+            else obj.matrix_basis.copy()
+        )
 
-        # Build transform matrix from only the components we want to apply,
-        # in Blender's order: location @ rotation @ scale
-        transform_matrix = Matrix.Identity(4)
+        obj.parent = None
+        obj.matrix_parent_inverse = Matrix.Identity(4)
 
-        if apply_scale:
-            scale_matrix = Matrix.Diagonal((scale.x, scale.y, scale.z, 1.0))
-            transform_matrix = scale_matrix @ transform_matrix
+        # Reset every transform channel, including the ones matrix_basis
+        # reads but the current rotation mode does not show, so none of them
+        # is applied a second time on export.
+        obj.delta_location = (0.0, 0.0, 0.0)
+        obj.delta_rotation_euler = (0.0, 0.0, 0.0)
+        obj.delta_rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+        obj.delta_scale = (1.0, 1.0, 1.0)
+        obj.rotation_euler = (0.0, 0.0, 0.0)
+        obj.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+        obj.rotation_axis_angle = (0.0, 0.0, 1.0, 0.0)
+        obj.scale = (1.0, 1.0, 1.0)
 
-        if apply_rotation:
-            rot_matrix = rot.to_matrix().to_4x4()
-            transform_matrix = rot_matrix @ transform_matrix
-
-        if apply_location:
-            loc_matrix = Matrix.Translation(loc)
-            transform_matrix = loc_matrix @ transform_matrix
-
-        # Apply transform to mesh data
-        mesh = obj.data
-        mesh.transform(transform_matrix)
-
-        # Reset the applied components on the object
-        if apply_location:
-            obj.location = (0.0, 0.0, 0.0)
-        if apply_rotation:
-            obj.rotation_euler = (0.0, 0.0, 0.0)
-            obj.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
-        if apply_scale:
-            obj.scale = (1.0, 1.0, 1.0)
-
-        # Update mesh
-        mesh.update()
-
-
-    except Exception as e:
+        if obj.type == "MESH" and obj.data:
+            transform_mesh_data(obj.data, world.to_3x3().to_4x4())
+            obj.location = world.translation
+        else:
+            obj.matrix_basis = world
+    except (AttributeError, RuntimeError, TypeError, ValueError) as e:
         raise RuntimeError(f"Transform application failed for {obj.name}") from e
+
+
+def resolve_fbx_axes(axis_forward, axis_up):
+    """Resolve a forward/up pair to the one the FBX exporter would use.
+
+    If forward and up land on the same axis (a degenerate combo the FBX export
+    operator silently auto-corrects via orientation_helper), apply Blender's
+    own resolution rule (bump the up axis to the next one), as
+    bpy_extras.axis_conversion_ensure does.
+
+    Returns:
+        tuple: (axis_forward, axis_up).
+    """
+    if axis_forward[-1] == axis_up[-1]:
+        axis_up = axis_up[:-1] + "XYZ"[("XYZ".index(axis_up[-1]) + 1) % 3]
+    return axis_forward, axis_up
 
 
 def get_fbx_export_space_matrix(axis_forward, axis_up, export_scale):
@@ -1793,13 +1791,8 @@ def get_fbx_export_space_matrix(axis_forward, axis_up, export_scale):
     Returns:
         mathutils.Matrix: 4x4 conversion matrix.
     """
-    # If forward and up land on the same axis (a degenerate combo the FBX export
-    # operator silently auto-corrects via orientation_helper), apply Blender's own
-    # resolution rule (bump the up axis to the next one) so axis_conversion doesn't
-    # raise and we match what the exporter would have done
-    # (bpy_extras.axis_conversion_ensure).
-    if axis_forward[-1] == axis_up[-1]:
-        axis_up = axis_up[:-1] + "XYZ"[("XYZ".index(axis_up[-1]) + 1) % 3]
+    # Resolve a degenerate pair first so axis_conversion doesn't raise
+    axis_forward, axis_up = resolve_fbx_axes(axis_forward, axis_up)
 
     m_axis = axis_conversion(
         from_forward="Y",
@@ -1853,14 +1846,12 @@ def baked_fbx_export_space(objects, axis_forward, axis_up, export_scale):
             obj.matrix_parent_inverse = Matrix.Identity(4)
             obj.matrix_basis = m_bake @ local @ m_bake_inv
         for mesh in meshes:
-            mesh.transform(m_bake)
-            mesh.update()
+            transform_mesh_data(mesh, m_bake)
             baked_meshes.append(mesh)
         yield
     finally:
         for mesh in baked_meshes:
-            mesh.transform(m_bake_inv)
-            mesh.update()
+            transform_mesh_data(mesh, m_bake_inv)
         for obj, parent_inverse, basis in saved:
             obj.matrix_parent_inverse = parent_inverse
             obj.matrix_basis = basis
@@ -2766,6 +2757,10 @@ def export_object(
                     if use_existing_selection
                     else [obj] + list(extra_objects or [])
                 )
+                fbx_forward, fbx_up = resolve_fbx_axes(
+                    scene_props.mesh_export_coord_forward,
+                    scene_props.mesh_export_coord_up,
+                )
                 with baked_fbx_export_space(
                     fbx_objects,
                     scene_props.mesh_export_coord_forward,
@@ -2779,17 +2774,17 @@ def export_object(
                         # hierarchy by baked_fbx_export_space above, so run the
                         # exporter with NEUTRAL settings: bake_space_transform=False
                         # writes the baked geometry raw (fast: skips the slow
-                        # per-vertex bake loop, Blender T39251), native axes add
-                        # no further rotation, and global_scale=1/100 with
-                        # apply_unit_scale=False + FBX_SCALE_NONE cancels the
-                        # exporter's forced x100 on the node while keeping
-                        # UnitScaleFactor=1.0 in the header (issue #9).
-                        # Note: the header's axis fields say Z up / Y forward
-                        # here, unlike the LodGroup export, which writes the
-                        # chosen axes.
+                        # per-vertex bake loop, Blender T39251), and
+                        # global_scale=1/100 with apply_unit_scale=False +
+                        # FBX_SCALE_NONE cancels the exporter's forced x100 on
+                        # the node while keeping UnitScaleFactor=1.0 in the
+                        # header (issue #9). use_space_transform=False writes
+                        # the chosen axes to the header (as the LodGroup export
+                        # does) without rotating the already-converted data.
                         global_scale=1.0 / METERS_TO_CENTIMETERS,
-                        axis_forward="Y",
-                        axis_up="Z",
+                        axis_forward=fbx_forward,
+                        axis_up=fbx_up,
+                        use_space_transform=False,
                         bake_space_transform=False,
                         apply_unit_scale=False,
                         apply_scale_options="FBX_SCALE_NONE",
@@ -4042,7 +4037,7 @@ class MESH_OT_batch_export(Operator):
                         )
 
                         # Rename for current LOD only. LOD0 already applied the
-                        # scale, rotation and FBX bake to this object, and
+                        # scale and rotation to this object, and
                         # export_scale still holds LOD0's value.
                         lod_obj_name = rename_lod_object(
                             base_lod_obj, base_name, lod_level
