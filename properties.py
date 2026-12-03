@@ -34,6 +34,9 @@ def refresh_preset_items_cache():
     global _preset_items_cache
     from . import operators
 
+    # Preset files have changed, so their cached settings are out of date too
+    operators.clear_preset_settings_cache()
+
     items = []
     try:
         all_presets = operators.get_all_preset_names()
@@ -647,12 +650,6 @@ class MeshExporterSettings(PropertyGroup):
     # Preset system properties
     mesh_export_current_preset: StringProperty(
         name="Current Preset", description="Currently active export preset", default=""
-    )
-
-    mesh_export_preset_modified: BoolProperty(
-        name="Preset Modified",
-        description="True if current settings differ from saved preset",
-        default=False,
     )
 
     mesh_export_preset_is_builtin: BoolProperty(

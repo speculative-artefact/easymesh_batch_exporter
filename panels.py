@@ -8,6 +8,7 @@ It includes the main exporter panel, LOD settings, and recent exports
 import time
 from bpy.types import Panel
 from . import export_indicators
+from . import operators
 
 
 # Main UI Panel
@@ -51,8 +52,11 @@ class MESH_PT_exporter_panel(Panel):
         # Vertical enum buttons for preset selection
         col.prop(settings, "mesh_export_preset_selector", expand=True)
 
-        # Modified indicator (prominent warning)
-        if settings.mesh_export_preset_modified and settings.mesh_export_current_preset:
+        # Modified indicator (prominent warning), worked out from the live
+        # settings so it appears as soon as one differs from the preset
+        if settings.mesh_export_current_preset and not operators.settings_match_preset(
+            settings, settings.mesh_export_current_preset
+        ):
             row = col.row()
             row.alert = True
             row.label(text="* Modified", icon="ERROR")

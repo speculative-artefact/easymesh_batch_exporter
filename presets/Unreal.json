@@ -6,6 +6,7 @@
   },
   "settings": {
     "mesh_export_apply_modifiers": "VISIBLE",
+    "mesh_export_collision_profile": "UNREAL",
     "mesh_export_coord_forward": "X",
     "mesh_export_coord_up": "Z",
     "mesh_export_embed_textures": true,
@@ -28,6 +29,7 @@
     "mesh_export_lod_symmetry_axis": "X",
     "mesh_export_lod_type": "COLLAPSE",
     "mesh_export_naming_convention": "UNREAL",
+    "mesh_export_naming_enabled": true,
     "mesh_export_prefix": "SM_",
     "mesh_export_preserve_normal_maps": true,
     "mesh_export_resize_textures": true,

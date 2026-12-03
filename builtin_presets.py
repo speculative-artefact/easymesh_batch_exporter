@@ -163,7 +163,7 @@ BUILTIN_PRESETS = {
             "mesh_export_apply_modifiers": "VISIBLE",
             # Naming (Unreal uses PascalCase)
             "mesh_export_naming_enabled": True,
-            "mesh_export_prefix": "",
+            "mesh_export_prefix": "SM_",
             "mesh_export_suffix": "",
             "mesh_export_naming_convention": "UNREAL",
             "mesh_export_collision_profile": "UNREAL",

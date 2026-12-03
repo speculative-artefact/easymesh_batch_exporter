@@ -53,6 +53,22 @@ METERS_TO_CENTIMETERS = (
 MAX_FILENAME_LENGTH = 100  # Conservative limit to avoid filesystem issues across OS
 FILENAME_TRUNCATE_SUFFIX = "..."  # Suffix appended to truncated names
 
+# A trailing LOD suffix on a source object's name (e.g. "Rock_LOD1")
+LOD_SUFFIX_PATTERN = re.compile(r"_LOD\d+$")
+
+# Custom property holding the name a temporary export object must have in the
+# exported file, and the suffix given to a user's datablock while it lends
+# that name to the export copy (see exact_export_names).
+EXPORT_NAME_PROP = "easymesh_export_name"
+DISPLACED_NAME_SUFFIX = ".easymesh_tmp"
+
+# USD texture downscale size for each LOD level
+USD_LOD_DOWNSCALE_SIZES = {1: "2048", 2: "1024", 3: "512", 4: "256"}
+
+# Reporting limits
+MAX_REASON_LENGTH = 200  # Characters of an error reason shown to the user
+MAX_REPORTED_ISSUES = 10  # Failures/warnings listed individually per export
+
 # Known Unreal Engine prefixes (used in naming convention)
 # See: https://docs.unrealengine.com/5.0/en-US/asset-naming-conventions-in-unreal-engine/  # noqa: E501
 UNREAL_KNOWN_PREFIXES = {
@@ -447,6 +463,7 @@ def create_slot_empties(obj: Object, scene_props, context: Context) -> List[Obje
 
         # Create empty at child's location
         empty = bpy.data.objects.new(slot_name, None)
+        set_export_name(empty, slot_name)
         empty.empty_display_type = "PLAIN_AXES"
         empty.empty_display_size = 0.5
 
@@ -527,6 +544,7 @@ def copy_empty_for_export(
 
     # Create new empty with same display settings
     empty_copy = bpy.data.objects.new(new_name, None)
+    set_export_name(empty_copy, new_name)
     empty_copy.empty_display_type = empty_obj.empty_display_type
     empty_copy.empty_display_size = empty_obj.empty_display_size
 
@@ -722,7 +740,7 @@ def copy_collision_for_export(
     # Copy object and its mesh data so the original is untouched.
     collision_copy = collision_obj.copy()
     collision_copy.data = collision_obj.data.copy()
-    collision_copy.name = new_name
+    set_export_name(collision_copy, new_name)
     context.collection.objects.link(collision_copy)
 
     # matrix_world already includes the effect of constraints and animation,
@@ -829,6 +847,102 @@ def temp_selection_context(context, active_object=None, selected_objects=None):
                 context.view_layer.objects.active = original_active
             except ReferenceError:
                 pass
+
+
+def restore_selection(context, active_object, selected_objects):
+    """Put the user's selection and active object back after an export."""
+    for obj in list(context.selected_objects):
+        obj.select_set(False)
+
+    for obj in selected_objects:
+        try:
+            obj.select_set(True)
+        except (ReferenceError, RuntimeError):
+            pass
+
+    try:
+        context.view_layer.objects.active = active_object
+    except (ReferenceError, RuntimeError):
+        pass
+
+
+def describe_error(error) -> str:
+    """Return a one-line reason for an exception, for operator reports."""
+    lines = [line.strip() for line in str(error).splitlines() if line.strip()]
+    if not lines:
+        return type(error).__name__
+    # Operator errors carry a traceback; the last line holds the cause.
+    reason = lines[-1]
+    if reason.startswith("Error: "):
+        reason = reason[len("Error: "):]
+    return reason[:MAX_REASON_LENGTH]
+
+
+def set_export_name(obj, name):
+    """Record the name a temporary object must have in the exported file.
+
+    Blender keeps names unique, so a copy cannot take a name the user's own
+    object still holds: it becomes "Cube.001" instead. The wanted name is
+    stored on the copy and applied by exact_export_names for the duration of
+    the exporter call.
+
+    Returns:
+        str: The wanted name.
+    """
+    obj.name = name
+    obj[EXPORT_NAME_PROP] = name
+    return name
+
+
+@contextlib.contextmanager
+def exact_export_names(objects):
+    """Give temporary export objects their exact names while exporting.
+
+    Any local object or mesh that already holds a wanted name is renamed out
+    of the way first and gets its name back on exit, so the user's scene is
+    left as it was. Mesh data takes its object's name, since exporters write
+    both.
+
+    Args:
+        objects: The objects about to be exported.
+    """
+    renamed = []  # (datablock, name before)
+    displaced = []  # (user's datablock, its real name)
+    recorded = []  # (object, wanted name)
+
+    def claim(datablock, collection, name):
+        if datablock.name == name:
+            return
+        holder = collection.get((name, None))
+        if holder is not None:
+            try:
+                holder.name = f"{name}{DISPLACED_NAME_SUFFIX}"
+            except (AttributeError, RuntimeError):
+                return
+            displaced.append((holder, name))
+        name_before = datablock.name
+        datablock.name = name
+        renamed.append((datablock, name_before))
+
+    try:
+        for obj in dict.fromkeys(objects):
+            if obj is None or EXPORT_NAME_PROP not in obj:
+                continue
+            name = obj[EXPORT_NAME_PROP]
+            # Keep the bookkeeping property out of the exported file.
+            del obj[EXPORT_NAME_PROP]
+            recorded.append((obj, name))
+            claim(obj, bpy.data.objects, name)
+            if obj.type == "MESH" and obj.data:
+                claim(obj.data, bpy.data.meshes, name)
+        yield
+    finally:
+        for datablock, name_before in reversed(renamed):
+            datablock.name = name_before
+        for holder, name in reversed(displaced):
+            holder.name = name
+        for obj, name in recorded:
+            obj[EXPORT_NAME_PROP] = name
 
 
 def convert_curve_to_mesh_object(curve_obj, context):
@@ -974,6 +1088,7 @@ def create_lod_hierarchy(base_obj, lod_objects, group_name, context):
     # Create an empty parent object. Name it cleanly (no "_LODGroup" suffix) so
     # the engine names the imported asset after group_name directly.
     parent_empty = bpy.data.objects.new(name=group_name, object_data=None)
+    set_export_name(parent_empty, group_name)
     parent_empty.empty_display_type = "PLAIN_AXES"
     parent_empty.empty_display_size = 1.0
 
@@ -986,11 +1101,11 @@ def create_lod_hierarchy(base_obj, lod_objects, group_name, context):
 
     # Set parent for base object and LODs
     base_obj.parent = parent_empty
-    base_obj.name = f"{group_name}_LOD0"
+    set_export_name(base_obj, f"{group_name}_LOD0")
 
     for i, lod_obj in enumerate(lod_objects, start=1):
         lod_obj.parent = parent_empty
-        lod_obj.name = f"{group_name}_LOD{i}"
+        set_export_name(lod_obj, f"{group_name}_LOD{i}")
 
     return parent_empty
 
@@ -1588,6 +1703,39 @@ def batch_export_preview_filename(
     return f"{base_name}{ext}"
 
 
+def resolve_export_base_name(original_name: str, scene_props) -> str:
+    """Return the export base name (and filename stem) for a source object.
+
+    Strips a trailing LOD suffix, then applies the naming convention, prefix
+    and suffix, and truncates over-long names.
+
+    Args:
+        original_name: The source object's name
+        scene_props: Scene properties containing naming settings
+
+    Returns:
+        The base name, without any LOD suffix or file extension
+    """
+    # Remove an existing LOD suffix (e.g. "Rock_LOD1"), but only a real one
+    # at the end of the name: "Castle_LODGE" is left alone.
+    original_name = LOD_SUFFIX_PATTERN.sub("", original_name) or original_name
+
+    # Resolve naming settings (gated by the naming-enabled toggle)
+    prefix, suffix, convention = resolve_naming(scene_props)
+
+    # Apply naming convention (this handles sanitisation internally)
+    base_name = prefix + apply_naming_convention(original_name, convention) + suffix
+
+    # Truncate if name too long to avoid filesystem issues
+    if len(base_name) > MAX_FILENAME_LENGTH:
+        suffix_len = len(FILENAME_TRUNCATE_SUFFIX)
+        base_name = (
+            base_name[: MAX_FILENAME_LENGTH - suffix_len] + FILENAME_TRUNCATE_SUFFIX
+        )
+
+    return base_name
+
+
 def setup_export_object(
     obj,
     original_obj_name,
@@ -1620,31 +1768,12 @@ def setup_export_object(
     if not obj:
         return None, None, 1.0
     try:
-        # Remove any existing LOD suffix if re-processing the same object
-        if "_LOD" in original_obj_name:
-            original_obj_name = original_obj_name.split("_LOD")[0]
-
-        # Resolve naming settings (gated by the naming-enabled toggle)
-        prefix, suffix, convention = resolve_naming(scene_props)
-
-        # Apply naming convention (this handles sanitisation internally)
-        original_obj_name = apply_naming_convention(original_obj_name, convention)
-
-        # Apply prefix and suffix
-        base_name = prefix + original_obj_name + suffix
-
-        # Truncate if name too long to avoid filesystem issues
-        if len(base_name) > MAX_FILENAME_LENGTH:
-            suffix_len = len(FILENAME_TRUNCATE_SUFFIX)
-            truncated = (
-                base_name[: MAX_FILENAME_LENGTH - suffix_len] + FILENAME_TRUNCATE_SUFFIX
-            )
-            base_name = truncated
+        base_name = resolve_export_base_name(original_obj_name, scene_props)
 
         final_name = (
             f"{base_name}_LOD{lod_level:02d}" if lod_level is not None else base_name
         )
-        obj.name = final_name
+        set_export_name(obj, final_name)
 
         # Detach from any parent and bake the world rotation, scale and shear
         # into the mesh, so the object's axes line up with the world. The
@@ -1677,7 +1806,7 @@ def setup_export_object(
                     1.0  # Don't pass to exporter, already applied to object
                 )
 
-        return obj.name, base_name, final_scale_factor
+        return final_name, base_name, final_scale_factor
     except Exception as e:
         raise RuntimeError(f"Failed to setup (rename/zero) {obj.name}: {e}") from e
 
@@ -1691,10 +1820,9 @@ def rename_lod_object(obj, base_name, lod_level):
     matrix_world is stale, the rotation too), so only the name changes here.
 
     Returns:
-        str: The object's name after renaming (Blender may add a suffix).
+        str: The object's export name for this level.
     """
-    obj.name = f"{base_name}_LOD{lod_level:02d}"
-    return obj.name
+    return set_export_name(obj, f"{base_name}_LOD{lod_level:02d}")
 
 
 def _flipped_corner_sources(mesh):
@@ -1956,14 +2084,17 @@ def apply_mesh_modifiers(obj, modifier_mode="VISIBLE"):
         modifier_mode (str): Which modifiers to apply ("NONE", "VISIBLE", "RENDER").
 
     Returns:
-        None
+        list: (modifier_name, reason) for each modifier that should have been
+            applied but could not be. Those modifiers are left out of the
+            export.
     """
+    failed_modifiers = []
     if not obj or obj.type != "MESH":
-        return
+        return failed_modifiers
 
     # Skip all modifier application if mode is NONE
     if modifier_mode == "NONE":
-        return
+        return failed_modifiers
 
     current_mode = obj.mode
     MeshOperations.safe_mode_set(obj, "OBJECT")
@@ -1998,17 +2129,13 @@ def apply_mesh_modifiers(obj, modifier_mode="VISIBLE"):
                     if is_large_mesh and len(applied_modifiers) % 3 == 0:
                         MeshOperations.update_mesh_data(obj, with_memory_cleanup=True)
 
-                except (RuntimeError, ReferenceError):
-                    pass
-            else:
-                status = (
-                    "viewport disabled"
-                    if modifier_mode == "VISIBLE"
-                    else "render disabled"
-                )
+                except (RuntimeError, ReferenceError) as e:
+                    failed_modifiers.append((mod_name, describe_error(e)))
     finally:
         if obj.mode != current_mode:
             bpy.ops.object.mode_set(mode=current_mode)
+
+    return failed_modifiers
 
 
 def compress_textures(obj, ratio, export_path=None, save_compressed=True):
@@ -2731,6 +2858,7 @@ def export_object(
     use_existing_selection=False,
     include_empties=False,
     extra_objects=None,
+    lod_level=None,
 ):
     """
     Exports a single object or current selection using scene properties.
@@ -2748,12 +2876,17 @@ def export_object(
         extra_objects (list, optional): Additional objects (e.g. attachment empties,
             collision meshes) to select alongside ``obj`` for single-object exports.
             Ignored when ``use_existing_selection`` is True. Defaults to None.
+        lod_level (int, optional): LOD level of ``obj`` when it is exported as
+            its own LOD file. Sets the texture suffix, size and quality.
+            Defaults to None (not a LOD export).
 
     Returns:
-        bool: True if export was successful, False otherwise.
+        bool: True once the file has been written.
+
+    Raises:
+        ExportFormatError: If the export fails, with the reason.
     """
     fmt = scene_props.mesh_export_format
-    success = False
     # base_file_path = os.path.splitext(file_path)[0] # Ensure no extension yet
     base_file_path = file_path
 
@@ -2772,20 +2905,13 @@ def export_object(
     else:
         export_filepath = f"{base_file_path}.{fmt.lower()}"
 
-    temp_lod_lvl = obj.name.split("_")[-1]
-
-    if temp_lod_lvl == "LOD01":
-        export_quality = math.ceil(scene_props.mesh_export_lod_ratio_01 * 100)
-        downscale_size = "2048"
-    elif temp_lod_lvl == "LOD02":
-        export_quality = math.ceil(scene_props.mesh_export_lod_ratio_02 * 100)
-        downscale_size = "1024"
-    elif temp_lod_lvl == "LOD03":
-        export_quality = math.ceil(scene_props.mesh_export_lod_ratio_03 * 100)
-        downscale_size = "512"
-    elif temp_lod_lvl == "LOD04":
-        export_quality = math.ceil(scene_props.mesh_export_lod_ratio_04 * 100)
-        downscale_size = "256"
+    # Texture settings for this LOD level. The level is passed in rather than
+    # read from the object's name, which the user is free to choose. Reduced
+    # LODs use the Texture Compression setting; LOD0 and non-LOD exports keep
+    # full quality.
+    if lod_level:
+        export_quality = scene_props.mesh_export_texture_quality
+        downscale_size = USD_LOD_DOWNSCALE_SIZES.get(lod_level, "KEEP")
     else:
         export_quality = 100
         downscale_size = "KEEP"
@@ -2801,13 +2927,7 @@ def export_object(
     original_references = {}
     if not scene_props.mesh_export_embed_textures:
         export_dir = os.path.dirname(export_filepath)
-        lod_suffix = ""
-
-        # Extract LOD suffix from object name if present
-        if "_LOD" in obj.name:
-            lod_part = obj.name.split("_LOD")[-1]
-            if len(lod_part) == 2 and lod_part.isdigit():
-                lod_suffix = f"_LOD{lod_part}"
+        lod_suffix = f"_LOD{lod_level:02d}" if lod_level is not None else ""
 
         external_textures, original_references = save_external_textures(
             obj,
@@ -2838,15 +2958,19 @@ def export_object(
     )
 
     with selection_context:
+        export_objects = (
+            list(bpy.context.selected_objects)
+            if use_existing_selection
+            else [obj] + list(extra_objects or [])
+        )
+        # Closed in the finally below, once the exporter has run
+        names = contextlib.ExitStack()
         try:
+            names.enter_context(exact_export_names(export_objects))
             if fmt == "FBX":
                 # Determine object types to export
                 fbx_object_types = {"MESH", "EMPTY"} if include_empties else {"MESH"}
-                fbx_objects = (
-                    list(bpy.context.selected_objects)
-                    if use_existing_selection
-                    else [obj] + list(extra_objects or [])
-                )
+                fbx_objects = export_objects
                 fbx_forward, fbx_up = resolve_fbx_axes(
                     scene_props.mesh_export_coord_forward,
                     scene_props.mesh_export_coord_up,
@@ -2986,7 +3110,7 @@ def export_object(
                     apply_modifiers=False,  # Handled by apply_mesh_modifiers
                 )
             else:
-                return False
+                raise ExportFormatError(f"Unsupported export format '{fmt}'")
 
             # Get file size
             file_size = os.path.getsize(export_filepath)
@@ -3051,22 +3175,16 @@ def export_object(
                         f"textures: {estimated_texture_size_mb:.1f} MB)"
                     )
 
-            success = True
-        except (
-            ReferenceError,
-            RuntimeError,
-            OSError,
-            AttributeError,
-            TypeError,
-            ValueError,
-        ):
-            success = False
+        except Exception as e:
+            # Pass the reason on, so the operator can report it to the user
+            raise ExportFormatError(describe_error(e)) from e
         finally:
+            names.close()
             # Restore original material references if we modified them
             if original_references:
                 restore_material_references(original_references)
 
-    return success
+    return True
 
 
 def calculate_progressive_ratio(target_ratio, previous_ratio):
@@ -3107,8 +3225,9 @@ def cleanup_object(obj, obj_name_for_log):
 
     # Then remove the object
     try:
-        mesh_data = obj.data  # Store reference before removing object
-        num_users = mesh_data.users
+        # Empties have no data: only meshes need the data clean-up below
+        mesh_data = obj.data if obj.type == "MESH" else None
+        num_users = mesh_data.users if mesh_data else 0
         poly_count = len(mesh_data.polygons) if mesh_data else 0
         was_large_mesh = poly_count > LARGE_MESH_THRESHOLD
 
@@ -3570,6 +3689,66 @@ def get_preset_description(preset_name: str) -> str:
     return ""
 
 
+# Parsed preset settings by preset name, so the panel can compare the current
+# settings against the active preset on every redraw without reading the file.
+_preset_settings_cache = {}
+
+
+def clear_preset_settings_cache() -> None:
+    """Forget cached preset settings after preset files change."""
+    _preset_settings_cache.clear()
+
+
+def read_preset_settings(preset_name: str) -> dict:
+    """Read the settings a preset applies.
+
+    A built-in preset's file may predate settings added in a later version
+    (the file is never overwritten, to keep the user's changes). Its missing
+    settings are filled in from the factory defaults, so the preset still
+    sets everything it is meant to.
+
+    Args:
+        preset_name: Name of the preset to read
+
+    Returns:
+        Dictionary of property names and values
+
+    Raises:
+        ResourceError: If the preset file is missing or cannot be read
+    """
+    cached = _preset_settings_cache.get(preset_name)
+    if cached is not None:
+        return cached
+
+    filepath = os.path.join(
+        get_preset_directory(), preset_name + PRESET_FILE_EXTENSION
+    )
+    if not os.path.exists(filepath):
+        raise ResourceError(f"Preset '{preset_name}' not found")
+
+    try:
+        with open(filepath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, IOError) as e:
+        raise ResourceError(f"Failed to read preset file: {e}") from e
+    except json.JSONDecodeError as e:
+        raise ResourceError(f"Invalid preset file format: {e}") from e
+
+    # Handle both the current format (with metadata) and the old one, in
+    # which the entire file is settings
+    saved_settings = data.get("settings", data) if isinstance(data, dict) else {}
+
+    settings_data = {}
+    if builtin_presets.is_builtin_preset(preset_name):
+        settings_data.update(
+            builtin_presets.get_builtin_preset_data(preset_name)["settings"]
+        )
+    settings_data.update(saved_settings)
+
+    _preset_settings_cache[preset_name] = settings_data
+    return settings_data
+
+
 def settings_match_preset(settings, preset_name: str) -> bool:
     """Check if current settings match a saved preset.
 
@@ -3588,37 +3767,29 @@ def settings_match_preset(settings, preset_name: str) -> bool:
     if not preset_name:
         return True  # No preset loaded, consider it matching
 
-    # Get saved preset data
     try:
-        preset_dir = get_preset_directory()
-        filename = preset_name + PRESET_FILE_EXTENSION
-        filepath = os.path.join(preset_dir, filename)
+        saved_settings = read_preset_settings(preset_name)
+    except ResourceError:
+        return False
 
-        if not os.path.exists(filepath):
+    for key, saved_value in saved_settings.items():
+        if key in PRESET_STATE_PROPERTIES or not hasattr(settings, key):
+            continue
+
+        current_value = getattr(settings, key)
+        if isinstance(current_value, float) and isinstance(
+            saved_value, (int, float)
+        ):
+            # Blender stores floats in single precision, so 0.1 reads back
+            # as 0.10000000149
+            if not math.isclose(
+                current_value, saved_value, rel_tol=1e-6, abs_tol=1e-6
+            ):
+                return False
+        elif current_value != saved_value:
             return False
 
-        with open(filepath, "r", encoding="utf-8") as f:
-            data = json.load(f)
-
-        # Extract settings dict (handle both old and new format)
-        if "settings" in data:
-            saved_settings = data["settings"]
-        else:
-            # Old format - entire file is settings
-            saved_settings = data
-
-        # Compare current settings with saved
-        current_settings = serialise_settings_to_dict(settings)
-
-        for key, saved_value in saved_settings.items():
-            current_value = current_settings.get(key)
-            if current_value != saved_value:
-                return False
-
-        return True
-
-    except (OSError, IOError, json.JSONDecodeError) as e:
-        return False
+    return True
 
 
 def get_all_preset_names() -> List[str]:
@@ -3899,9 +4070,7 @@ class MESH_OT_batch_export(Operator):
 
                     # Apply modifiers before setup bakes the transform, so they
                     # evaluate in the object's own local space, as in the viewport.
-                    apply_mesh_modifiers(
-                        lod_obj, scene_props.mesh_export_apply_modifiers
-                    )
+                    self._apply_modifiers(lod_obj, obj.name, scene_props)
 
                     # Setup object (naming, location, scale). This path exports
                     # directly below and keeps the FBX exporter's own space bake.
@@ -4007,45 +4176,48 @@ class MESH_OT_batch_export(Operator):
                 scene_props.mesh_export_coord_up,
             )
 
-            # Export FBX with hierarchy
+            # Export FBX with hierarchy, with every node carrying its exact name
             try:
-                bpy.ops.export_scene.fbx(
-                    filepath=export_path,
-                    use_selection=True,
-                    # Match the per-object FBX export: bake scaling into the
-                    # geometry (UnitScaleFactor=1.0) so Unreal imports at the
-                    # correct scale (issue #9). export_scale already carries the
-                    # units conversion from setup_export_object; divide by
-                    # METERS_TO_CENTIMETERS to cancel the exporter's forced x100.
-                    global_scale=export_scale / METERS_TO_CENTIMETERS,
-                    apply_unit_scale=False,
-                    apply_scale_options="FBX_SCALE_NONE",
-                    axis_forward=fbx_forward,
-                    axis_up=fbx_up,
-                    # Bake axis conversion into geometry so it survives re-import
-                    # (Blender T95408) - matches the per-object FBX export above.
-                    bake_space_transform=True,
-                    object_types=fbx_object_types,
-                    use_mesh_modifiers=False,  # Already applied
-                    # "Fast" method skips the separate triangulate pass, so let the
-                    # exporter triangulate the LOD meshes here instead.
-                    use_triangles=(
-                        scene_props.mesh_export_tri
-                        and scene_props.mesh_export_tri_method == "FAST"
-                    ),
-                    mesh_smooth_type=scene_props.mesh_export_smoothing,
-                    use_tspace=True,
-                    path_mode="COPY"
-                    if scene_props.mesh_export_embed_textures
-                    else "AUTO",
-                    embed_textures=scene_props.mesh_export_embed_textures,
-                )
+                with exact_export_names(
+                    [parent_empty] + lod_objects + temp_empties
+                ):
+                    bpy.ops.export_scene.fbx(
+                        filepath=export_path,
+                        use_selection=True,
+                        # Match the per-object FBX export: bake scaling into the
+                        # geometry (UnitScaleFactor=1.0) so Unreal imports at the
+                        # correct scale (issue #9). export_scale already carries the
+                        # units conversion from setup_export_object; divide by
+                        # METERS_TO_CENTIMETERS to cancel the exporter's forced x100.
+                        global_scale=export_scale / METERS_TO_CENTIMETERS,
+                        apply_unit_scale=False,
+                        apply_scale_options="FBX_SCALE_NONE",
+                        axis_forward=fbx_forward,
+                        axis_up=fbx_up,
+                        # Bake axis conversion into geometry so it survives re-import
+                        # (Blender T95408) - matches the per-object FBX export above.
+                        bake_space_transform=True,
+                        object_types=fbx_object_types,
+                        use_mesh_modifiers=False,  # Already applied
+                        # "Fast" method skips the separate triangulate pass, so let the
+                        # exporter triangulate the LOD meshes here instead.
+                        use_triangles=(
+                            scene_props.mesh_export_tri
+                            and scene_props.mesh_export_tri_method == "FAST"
+                        ),
+                        mesh_smooth_type=scene_props.mesh_export_smoothing,
+                        use_tspace=True,
+                        path_mode="COPY"
+                        if scene_props.mesh_export_embed_textures
+                        else "AUTO",
+                        embed_textures=scene_props.mesh_export_embed_textures,
+                    )
                 successful_exports = len(lod_objects)  # All LODs including base
             except Exception as e:
-                failed_exports.append(f"{obj.name} (Export failed: {e})")
+                failed_exports.append((obj.name, f"export failed: {describe_error(e)}"))
 
         except Exception as e:
-            failed_exports.append(f"{obj.name} (Processing failed: {e})")
+            failed_exports.append((obj.name, describe_error(e)))
 
         finally:
             # Clean up temporary empties
@@ -4118,9 +4290,7 @@ class MESH_OT_batch_export(Operator):
                         )
                         # Apply modifiers before setup bakes the transform, so they
                         # evaluate in the object's own local space, as in the viewport.
-                        apply_mesh_modifiers(
-                            lod_obj, scene_props.mesh_export_apply_modifiers
-                        )
+                        self._apply_modifiers(lod_obj, original_obj.name, scene_props)
                         (lod_obj_name, base_name, export_scale) = setup_export_object(
                             lod_obj, original_obj.name, scene_props, lod_level
                         )
@@ -4161,21 +4331,25 @@ class MESH_OT_batch_export(Operator):
 
                     # Export current LOD
                     lod_file_path = os.path.join(export_base_path, lod_obj_name)
-                    if export_object(lod_obj, lod_file_path, scene_props, export_scale):
-                        successful_exports += 1
-                    else:
-                        raise RuntimeError("Export func failed")
+                    export_object(
+                        lod_obj,
+                        lod_file_path,
+                        scene_props,
+                        export_scale,
+                        lod_level=lod_level,
+                    )
+                    successful_exports += 1
 
                     # Update previous ratio for next iteration
                     previous_ratio = target_ratio
 
                 except Exception as lod_e:
-                    log_name = (
-                        lod_obj_name
-                        if lod_obj_name
-                        else f"{original_obj.name}_LOD{lod_level:02d}"
+                    failed_exports.append(
+                        (
+                            original_obj.name,
+                            f"LOD{lod_level:02d}: {describe_error(lod_e)}",
+                        )
                     )
-                    failed_exports.append(f"{original_obj.name} (LOD{lod_level:02d})")
                     # Break the loop on error since subsequent LODs depend on previous
                     break
 
@@ -4217,7 +4391,7 @@ class MESH_OT_batch_export(Operator):
             with temporary_object(export_obj, export_obj_name) as obj:
                 # Apply modifiers before setup bakes the transform, so they
                 # evaluate in the object's own local space, as in the viewport.
-                apply_mesh_modifiers(obj, scene_props.mesh_export_apply_modifiers)
+                self._apply_modifiers(obj, original_obj.name, scene_props)
                 (export_obj_name, base_name, export_scale) = setup_export_object(
                     obj, original_obj.name, scene_props
                 )
@@ -4279,21 +4453,18 @@ class MESH_OT_batch_export(Operator):
                 # Pass empties/collisions as extra objects so they're selected
                 # alongside the mesh (temp_selection_context selects exactly these).
                 extra_objects = temp_empties + temp_collisions
-                if export_object(
+                export_object(
                     obj,
                     file_path,
                     scene_props,
                     export_scale,
                     include_empties=include_empties,
                     extra_objects=extra_objects,
-                ):
-                    return 1, []
-                else:
-                    return 0, [original_obj.name]
+                )
+                return 1, []
 
         except Exception as e:
-            log_name = export_obj_name if export_obj_name else original_obj.name
-            return 0, [f"{original_obj.name} (Processing Error)"]
+            return 0, [(original_obj.name, describe_error(e))]
         finally:
             # Cleanup temporary empties
             for temp_empty in temp_empties:
@@ -4361,9 +4532,7 @@ class MESH_OT_batch_export(Operator):
 
                     # Apply modifiers before setup bakes the transform, so they
                     # evaluate in the object's own local space, as in the viewport.
-                    apply_mesh_modifiers(
-                        export_obj, scene_props.mesh_export_apply_modifiers
-                    )
+                    self._apply_modifiers(export_obj, original_obj.name, scene_props)
 
                     # Process the base object (LOD0 or single export)
                     # Skip zero location for batch to preserve spatial relationships
@@ -4466,7 +4635,7 @@ class MESH_OT_batch_export(Operator):
                                 temp_objects.append(lod_obj)
 
                                 # Rename for current LOD
-                                lod_obj.name = f"{base_name}_LOD{lod_level:02d}"
+                                rename_lod_object(lod_obj, base_name, lod_level)
 
                                 # Calculate progressive ratio
                                 if previous_ratio > 0:
@@ -4494,14 +4663,17 @@ class MESH_OT_batch_export(Operator):
                                 RuntimeError,
                                 AttributeError,
                                 ValueError,
-                            ):
-                                pass
+                            ) as lod_e:
                                 # Continue with other objects even if
                                 # LOD generation fails
+                                self._warnings.append(
+                                    f"'{original_obj.name}': LOD{lod_level:02d} was "
+                                    f"not generated ({describe_error(lod_e)})"
+                                )
 
 
                 except Exception as obj_e:
-                    failed_objects.append(original_obj.name)
+                    failed_objects.append((original_obj.name, describe_error(obj_e)))
                     # Continue processing other objects
 
             # Check if we have any objects to export
@@ -4537,21 +4709,20 @@ class MESH_OT_batch_export(Operator):
             # batch_export_scale contains the actual scale to pass to the
             # exporter. use_existing_selection=True tells export_object to
             # use the selection we set up above
-            if export_object(
+            export_object(
                 mesh_objects[0] if mesh_objects else processed_objects[0],
                 file_path,
                 scene_props,
                 export_scale=batch_export_scale,
                 use_existing_selection=True,
                 include_empties=has_empties,
-            ):
-                # Count as 1 successful export (the batch file)
-                return 1, failed_objects
-            else:
-                return 0, [obj.name for obj in objects_to_export]
+            )
+            # Count as 1 successful export (the batch file)
+            return 1, failed_objects
 
         except Exception as e:
-            return 0, [obj.name for obj in objects_to_export]
+            reason = describe_error(e)
+            return 0, [(obj.name, reason) for obj in objects_to_export]
 
         finally:
             # Cleanup all temporary objects (includes mesh copies)
@@ -4576,8 +4747,63 @@ class MESH_OT_batch_export(Operator):
             ):
                 MemoryManager.request_cleanup()
 
-    def _generate_export_report(self, successful_exports, failed_exports, elapsed_time):
+    def _apply_modifiers(self, obj, source_name, scene_props):
+        """Apply modifiers to an export copy, noting any that cannot be applied."""
+        failed = apply_mesh_modifiers(obj, scene_props.mesh_export_apply_modifiers)
+        for modifier_name, reason in failed:
+            self._warnings.append(
+                f"'{source_name}': modifier '{modifier_name}' was not applied "
+                f"({reason})"
+            )
+
+    def _check_filename_clashes(self, objects_to_export, scene_props):
+        """Refuse an export in which two objects would write the same file.
+
+        Naming conventions can map different object names to one filename
+        ("My Mesh" and "my_mesh" under the Godot convention), and the second
+        export would silently overwrite the first.
+
+        Raises:
+            ValidationError: If two objects resolve to the same filename.
+        """
+        # Compared without case: Windows and macOS filesystems ignore it.
+        names_by_file = {}
+        for obj in objects_to_export:
+            base_name = resolve_export_base_name(obj.name, scene_props)
+            names_by_file.setdefault(base_name.casefold(), (base_name, []))[1].append(
+                obj.name
+            )
+
+        clashes = [
+            (base_name, names)
+            for base_name, names in names_by_file.values()
+            if len(names) > 1
+        ]
+        if not clashes:
+            return
+
+        base_name, names = clashes[0]
+        quoted = " and ".join(f"'{name}'" for name in names[:3])
+        if len(names) > 3:
+            quoted += f" (and {len(names) - 3} more)"
+        message = (
+            f"{quoted} would each export as '{base_name}' and overwrite one "
+            f"another. Rename them so each has its own filename."
+        )
+        if len(clashes) > 1:
+            message += f" {len(clashes) - 1} other filename(s) clash too."
+        raise ValidationError(message)
+
+    def _generate_export_report(
+        self, successful_exports, failed_exports, elapsed_time, warning_count=0
+    ):
         """Generate final export report message.
+
+        Args:
+            successful_exports: Number of files written
+            failed_exports: List of (object_name, reason) tuples
+            elapsed_time: Seconds the export took
+            warning_count: Number of warnings raised along the way
 
         Returns:
             tuple: (message, report_type, overall_success)
@@ -4589,20 +4815,28 @@ class MESH_OT_batch_export(Operator):
         )
 
         if failed_exports:
-            unique_fails = sorted(list(set(f.split(" (")[0] for f in failed_exports)))
-            fail_summary = (
-                f"Failed exports logged for: {len(unique_fails)} original "
-                f"objects ({', '.join(unique_fails[:5])}"
-                f"{'...' if len(unique_fails) > 5 else ''}). Check console/log."
+            unique_fails = sorted(set(name for name, _ in failed_exports))
+            message += (
+                f" Failed: {len(unique_fails)} object(s) "
+                f"({', '.join(unique_fails[:5])}"
+                f"{'...' if len(unique_fails) > 5 else ''})."
             )
-            message += f" {fail_summary}"
 
-        report_type = {"INFO"} if overall_success else {"WARNING"}
+        if warning_count:
+            message += f" {warning_count} warning(s)."
+
+        if failed_exports or warning_count:
+            message += " See the Info editor for details."
+
+        report_type = (
+            {"INFO"} if overall_success and not warning_count else {"WARNING"}
+        )
         return message, report_type, overall_success
 
     def execute(self, context):
         """Runs the batch export process."""
         start_time = time.time()
+        self._warnings = []
 
         try:
             # Validate setup
@@ -4637,107 +4871,121 @@ class MESH_OT_batch_export(Operator):
             and not hierarchy_mode
         )  # Batch mode incompatible with hierarchy export
 
-        if is_batch_gltf:
-            # Use the user-specified batch name from the dialog when present.
-            # When execute() is called directly (tests, scripting, headless)
-            # invoke() never ran, so batch_name is empty - pass None so
-            # get_batch_export_filename() auto-detects the default name.
-            override_name = self.batch_name.strip() if self.batch_name else None
-
-
-            wm.progress_begin(0, 100)
+        # Every other mode writes one file (or file set) per object
+        if not is_batch_gltf:
             try:
-                wm.progress_update(50)
-
-                # Process all objects as a batch with user-specified name
-                successful_exports, failed_exports = self._process_batch_gltf_export(
-                    objects_to_export,
-                    context,
-                    scene_props,
-                    export_base_path,
-                    override_name,
-                )
-
-                # Mark all original objects as exported if successful
-                if successful_exports > 0:
-                    for original_obj in objects_to_export:
-                        if original_obj.name not in failed_exports:
-                            export_indicators.mark_object_as_exported(original_obj)
-
-                wm.progress_update(100)
-
-            except KeyboardInterrupt:
-                self.report({"INFO"}, "Export cancelled by user")
+                self._check_filename_clashes(objects_to_export, scene_props)
+            except ValidationError as e:
+                self.report({"WARNING"}, str(e))
                 return {"CANCELLED"}
-            except Exception as e:
-                self.report({"ERROR"}, f"Critical batch export error: {e}")
-                return {"CANCELLED"}
-            finally:
-                wm.progress_end()
-                MemoryManager.cleanup_if_pending()
 
-        else:
-            # Standard per-object export
-            if hierarchy_mode:
-                pass
-            else:
-                pass
+        # The export paths change the selection to drive the exporters, so
+        # remember the user's and put it back whatever happens.
+        original_active = context.view_layer.objects.active
+        original_selected = list(context.selected_objects)
 
-            wm.progress_begin(0, total_items)
-            try:
-                # Process each object
-                for index, original_obj in enumerate(objects_to_export):
-                    wm.progress_update(index + 1)
+        try:
+            if is_batch_gltf:
+                # Use the user-specified batch name from the dialog when present.
+                # When execute() is called directly (tests, scripting, headless)
+                # invoke() never ran, so batch_name is empty - pass None so
+                # get_batch_export_filename() auto-detects the default name.
+                override_name = self.batch_name.strip() if self.batch_name else None
 
-                    try:
-                        # Process with hierarchy mode, regular LOD, or single export
-                        if hierarchy_mode:
-                            success_count, failures = (
-                                self._process_object_hierarchy_export(
-                                    original_obj, context, scene_props, export_base_path
+                wm.progress_begin(0, 100)
+                try:
+                    wm.progress_update(50)
+
+                    # Process all objects as a batch with user-specified name
+                    successful_exports, failed_exports = (
+                        self._process_batch_gltf_export(
+                            objects_to_export,
+                            context,
+                            scene_props,
+                            export_base_path,
+                            override_name,
+                        )
+                    )
+
+                    # Mark all original objects as exported if successful
+                    if successful_exports > 0:
+                        failed_names = {name for name, _ in failed_exports}
+                        for original_obj in objects_to_export:
+                            if original_obj.name not in failed_names:
+                                export_indicators.mark_object_as_exported(
+                                    original_obj
                                 )
-                            )
-                        elif scene_props.mesh_export_lod:
-                            success_count, failures = self._process_lod_export(
+
+                    wm.progress_update(100)
+
+                except KeyboardInterrupt:
+                    self.report({"INFO"}, "Export cancelled by user")
+                    return {"CANCELLED"}
+                except Exception as e:
+                    self.report({"ERROR"}, f"Critical batch export error: {e}")
+                    return {"CANCELLED"}
+                finally:
+                    wm.progress_end()
+                    MemoryManager.cleanup_if_pending()
+
+            else:
+                # Standard per-object export
+                wm.progress_begin(0, total_items)
+                try:
+                    # Process each object
+                    for index, original_obj in enumerate(objects_to_export):
+                        wm.progress_update(index + 1)
+
+                        try:
+                            # Hierarchy mode, regular LOD, or single export
+                            if hierarchy_mode:
+                                process = self._process_object_hierarchy_export
+                            elif scene_props.mesh_export_lod:
+                                process = self._process_lod_export
+                            else:
+                                process = self._process_single_export
+                            success_count, failures = process(
                                 original_obj, context, scene_props, export_base_path
                             )
-                        else:
-                            success_count, failures = self._process_single_export(
-                                original_obj, context, scene_props, export_base_path
+
+                            # Update tracking
+                            successful_exports += success_count
+                            failed_exports.extend(failures)
+
+                            # Mark object if successful
+                            if not failures:
+                                export_indicators.mark_object_as_exported(
+                                    original_obj
+                                )
+
+                        except Exception as e:
+                            failed_exports.append(
+                                (original_obj.name, describe_error(e))
                             )
 
-                        # Update tracking
-                        successful_exports += success_count
-                        failed_exports.extend(failures)
+                except KeyboardInterrupt:
+                    self.report({"INFO"}, "Export cancelled by user")
+                    return {"CANCELLED"}
+                except Exception as e:
+                    self.report({"ERROR"}, f"Critical export error: {e}")
+                    return {"CANCELLED"}
+                finally:
+                    wm.progress_end()
+                    # Ensure any pending memory cleanup is performed
+                    MemoryManager.cleanup_if_pending()
+        finally:
+            restore_selection(context, original_active, original_selected)
 
-                        # Mark object if successful
-                        if not failures:
-                            export_indicators.mark_object_as_exported(original_obj)
-                        else:
-                            pass
+        # Report each failure and warning with its reason, then the summary
+        # last so it is the message left showing in the status bar.
+        for name, reason in failed_exports[:MAX_REPORTED_ISSUES]:
+            self.report({"WARNING"}, f"Export failed for '{name}': {reason}")
+        for warning in self._warnings[:MAX_REPORTED_ISSUES]:
+            self.report({"WARNING"}, warning)
 
-                    except ProcessingError as e:
-                        failed_exports.append(f"{original_obj.name} (Processing Error)")
-                    except ResourceError as e:
-                        failed_exports.append(f"{original_obj.name} (Resource Error)")
-                    except Exception as e:
-                        failed_exports.append(f"{original_obj.name} (Unexpected Error)")
-
-            except KeyboardInterrupt:
-                self.report({"INFO"}, "Export cancelled by user")
-                return {"CANCELLED"}
-            except Exception as e:
-                self.report({"ERROR"}, f"Critical export error: {e}")
-                return {"CANCELLED"}
-            finally:
-                wm.progress_end()
-                # Ensure any pending memory cleanup is performed
-                MemoryManager.cleanup_if_pending()
-
-        # Generate and display report
         elapsed_time = time.time() - start_time
         message, report_type, overall_success = self._generate_export_report(
-            successful_exports, failed_exports, elapsed_time
+            successful_exports, failed_exports, elapsed_time, len(self._warnings)
         )
 
         self.report(report_type, message)
@@ -4869,7 +5117,6 @@ class MESH_OT_save_export_preset(Operator):
 
         # Update current preset properties
         settings.mesh_export_current_preset = self.preset_name
-        settings.mesh_export_preset_modified = False  # Just saved, so not modified
         settings.mesh_export_preset_is_builtin = False  # User-created preset
         settings.mesh_export_preset_selector = (
             self.preset_name
@@ -4900,39 +5147,13 @@ class MESH_OT_load_export_preset(Operator):
             self.report({"ERROR"}, "No preset name specified")
             return {"CANCELLED"}
 
-        # Get preset directory
+        # Read the preset afresh, in case its file was edited by hand
+        clear_preset_settings_cache()
         try:
-            preset_dir = get_preset_directory()
+            settings_data = read_preset_settings(self.preset_name)
         except ResourceError as e:
-            self.report({"ERROR"}, f"Cannot access preset directory: {e}")
+            self.report({"ERROR"}, str(e))
             return {"CANCELLED"}
-
-        # Build file path
-        filename = self.preset_name + PRESET_FILE_EXTENSION
-        filepath = os.path.join(preset_dir, filename)
-
-        # Check if file exists
-        if not os.path.exists(filepath):
-            self.report({"ERROR"}, f"Preset '{self.preset_name}' not found")
-            return {"CANCELLED"}
-
-        # Read JSON file
-        try:
-            with open(filepath, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, IOError) as e:
-            self.report({"ERROR"}, f"Failed to read preset file: {e}")
-            return {"CANCELLED"}
-        except json.JSONDecodeError as e:
-            self.report({"ERROR"}, f"Invalid preset file format: {e}")
-            return {"CANCELLED"}
-
-        # Extract settings dict (handle both old and new format with metadata)
-        if "settings" in data:
-            settings_data = data["settings"]
-        else:
-            # Old format - entire file is settings
-            settings_data = data
 
         # Deserialise settings from dict
         try:
@@ -4943,7 +5164,6 @@ class MESH_OT_load_export_preset(Operator):
 
         # Update current preset properties
         settings.mesh_export_current_preset = self.preset_name
-        settings.mesh_export_preset_modified = False  # Just loaded, so not modified
         settings.mesh_export_preset_is_builtin = builtin_presets.is_builtin_preset(
             self.preset_name
         )
@@ -5023,7 +5243,6 @@ class MESH_OT_delete_export_preset(Operator):
         # Clear current preset if it was the deleted one
         if settings.mesh_export_current_preset == self.preset_name:
             settings.mesh_export_current_preset = ""
-            settings.mesh_export_preset_modified = False
             settings.mesh_export_preset_is_builtin = False
             # Get first available preset from refreshed cache for selector
             all_presets = get_all_preset_names()
@@ -5111,9 +5330,6 @@ class MESH_OT_update_current_preset(Operator):
         except (OSError, IOError) as e:
             self.report({"ERROR"}, f"Failed to update preset file: {e}")
             return {"CANCELLED"}
-
-        # Clear modified flag
-        settings.mesh_export_preset_modified = False
 
         # Refresh the preset enum cache (in case description changed)
         from . import properties
@@ -5266,24 +5482,10 @@ class MESH_OT_reset_preset_to_default(Operator):
 
         # Reload the preset
         try:
-            preset_dir = get_preset_directory()
-            filename = preset_name + PRESET_FILE_EXTENSION
-            filepath = os.path.join(preset_dir, filename)
-
-            with open(filepath, "r", encoding="utf-8") as f:
-                data = json.load(f)
-
-            # Extract settings
-            if "settings" in data:
-                settings_data = data["settings"]
-            else:
-                settings_data = data
-
-            # Apply settings
-            deserialise_settings_from_dict(settings, settings_data)
-
-            # Clear modified flag
-            settings.mesh_export_preset_modified = False
+            clear_preset_settings_cache()
+            deserialise_settings_from_dict(
+                settings, read_preset_settings(preset_name)
+            )
 
         except Exception as e:
             self.report({"WARNING"}, f"Preset reset but failed to reload: {e}")
