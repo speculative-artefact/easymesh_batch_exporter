@@ -8,6 +8,7 @@ texture compression, and cleanup of temporary objects.
 import bpy
 import bmesh
 import os
+import shutil
 import time
 import contextlib
 import re
@@ -462,11 +463,40 @@ def create_slot_empties(obj: Object, scene_props, context: Context) -> List[Obje
     return slot_empties
 
 
+def attach_export_child(child: Object, export_obj: Object, source_obj: Object,
+                        child_world: Matrix) -> None:
+    """Parent a temporary child (empty, slot or collision) to an export copy.
+
+    setup_export_object bakes the source object's rotation and scale into the
+    export copy's mesh, so the copy's local axes line up with the world and
+    its origin sits where the source object's origin was. Any location change
+    and export scale it applies act on the whole hierarchy, so a child placed
+    at its world offset from the source origin keeps the same position
+    relative to the exported geometry.
+
+    The offset is computed from the source object rather than from the export
+    copy's matrix_world, which Blender does not refresh until the next
+    depsgraph update.
+
+    Args:
+        child: The temporary object to parent
+        export_obj: The export copy it attaches to
+        source_obj: The user's original object the export copy was made from
+        child_world: The child's world matrix in the user's scene
+    """
+    child.parent = export_obj
+    child.matrix_parent_inverse = Matrix.Identity(4)
+    child.matrix_basis = (
+        Matrix.Translation(-source_obj.matrix_world.translation) @ child_world
+    )
+
+
 def copy_empty_for_export(
     empty_obj: Object,
     parent_obj: Optional[Object],
     context: Context,
     convention: str = "DEFAULT",
+    source_obj: Optional[Object] = None,
 ) -> Object:
     """
     Create a copy of an empty object for export with optional parent relationship.
@@ -478,6 +508,8 @@ def copy_empty_for_export(
         parent_obj: The parent object to set (or None for no parent)
         context: Blender context
         convention: Naming convention to apply to the empty name
+        source_obj: The original object parent_obj was copied from. Required
+            when parent_obj is given.
 
     Returns:
         The newly created empty copy
@@ -499,18 +531,11 @@ def copy_empty_for_export(
     # Link to collection
     context.collection.objects.link(empty_copy)
 
-    # Set parent and preserve local transform
+    # Set parent and preserve the offset from the source object
     if parent_obj:
-        # Store the world matrix before parenting
-        world_matrix = empty_obj.matrix_world.copy()
-
-        # Set parent
-        empty_copy.parent = parent_obj
-
-        # Calculate local matrix relative to new parent
-        # local = parent_world_inverse @ child_world
-        parent_matrix_inv = parent_obj.matrix_world.inverted()
-        empty_copy.matrix_local = parent_matrix_inv @ world_matrix
+        attach_export_child(
+            empty_copy, parent_obj, source_obj, empty_obj.matrix_world.copy()
+        )
     else:
         # No parent - just copy world transform
         empty_copy.matrix_world = empty_obj.matrix_world.copy()
@@ -666,6 +691,7 @@ def copy_collision_for_export(
     index: int,
     context: Context,
     scene_props,
+    source_obj: Object = None,
 ) -> Object:
     """
     Create a copy of a collision mesh for export, named and parented for the
@@ -682,6 +708,7 @@ def copy_collision_for_export(
         index: Zero-based index among this render mesh's collisions
         context: Blender context
         scene_props: Scene properties containing collision settings
+        source_obj: The original object parent_obj was copied from
 
     Returns:
         The newly created collision mesh copy.
@@ -696,10 +723,10 @@ def copy_collision_for_export(
     collision_copy.name = new_name
     context.collection.objects.link(collision_copy)
 
-    # Parent to the render object and preserve the world position.
-    world_matrix = collision_obj.matrix_world.copy()
-    collision_copy.parent = parent_obj
-    collision_copy.matrix_local = parent_obj.matrix_world.inverted() @ world_matrix
+    # Parent to the render object and preserve the offset from its source.
+    attach_export_child(
+        collision_copy, parent_obj, source_obj, collision_obj.matrix_world.copy()
+    )
 
 
     return collision_copy
@@ -1540,16 +1567,36 @@ def get_batch_export_filename(
     return final_name
 
 
+def batch_export_preview_filename(
+    objects: List[Object], scene_props, batch_name: str
+) -> str:
+    """Return the exact filename a combined glTF batch export will write.
+
+    Uses get_batch_export_filename, so the dialog preview cannot drift from
+    the real naming order, and the extension for the chosen glTF type.
+    """
+    base_name = get_batch_export_filename(
+        objects, scene_props, override_name=batch_name.strip()
+    )
+    ext = ".glb" if scene_props.mesh_export_gltf_type == "GLB" else ".gltf"
+    return f"{base_name}{ext}"
+
+
 def setup_export_object(
     obj,
     original_obj_name,
     scene_props,
     lod_level=None,
     skip_zero_location=False,
-    prebake_fbx_space=True,
 ):
     """
     Renames object, applies prefix/suffix/LOD naming, zeros location.
+
+    The object is unparented (keeping its world transform) and its rotation
+    and scale are baked into the mesh, so afterwards its local axes match the
+    world axes. For FBX, the axis conversion and export scale are applied
+    later, by export_object, so modifiers and decimation still run in
+    Blender's own space.
 
     Args:
         obj (bpy.types.Object): The object to set up for export.
@@ -1558,11 +1605,6 @@ def setup_export_object(
         lod_level (int, optional): LOD level for naming. Defaults to None.
         skip_zero_location (bool): Skip zero location even if enabled in settings.
             Used for batch exports to preserve spatial relationships. Defaults to False.
-        prebake_fbx_space (bool): For FBX, pre-bake the axis conversion + export
-            scale into geometry so the exporter can skip its slow per-vertex bake
-            (see bake_fbx_export_space). Set False for the LOD-hierarchy path, where
-            geometry baking would desync the parent empty's node transform from its
-            children. Defaults to True.
 
     Returns:
         tuple: The final name, base name, and export scale of the object.
@@ -1596,18 +1638,18 @@ def setup_export_object(
         )
         obj.name = final_name
 
-        # Check if object's scale is already 1.0
-        # Use epsilon comparison to account for floating-point precision errors
-        scale_epsilon = (
-            1e-6  # 0.000001 - well below human-perceptible scale differences
-        )
-        if (
-            abs(obj.scale[0] - 1.0) > scale_epsilon
-            or abs(obj.scale[1] - 1.0) > scale_epsilon
-            or abs(obj.scale[2] - 1.0) > scale_epsilon
-        ):
-            # Apply scale transform if not 1.0
-            apply_transforms(obj, apply_scale=True)
+        # Detach from any parent, keeping the world transform. The parent is
+        # not exported, so its rotation and scale must end up in this object;
+        # leaving it parented would apply them a second time on export.
+        if obj.parent is not None:
+            world_matrix = obj.matrix_world.copy()
+            obj.parent = None
+            obj.matrix_parent_inverse = Matrix.Identity(4)
+            obj.matrix_basis = world_matrix
+
+        # Bake rotation and scale into the mesh so the object's axes line up
+        # with the world (location is handled below)
+        apply_transforms(obj, apply_rotation=True, apply_scale=True)
 
         # Zero location if specified in scene properties
         # Skip for batch exports to preserve spatial relationships
@@ -1620,41 +1662,38 @@ def setup_export_object(
         if scene_props.mesh_export_units == "CENTIMETERS":
             # Apply conversion factor for Metres (Blender default) to Centimetres
             final_scale_factor *= METERS_TO_CENTIMETERS
-        else:
-            pass
 
         # For GLTF and USD, apply scale to object transform instead of
         # passing to exporter. This avoids potential exporter parameter
-        # issues whilst maintaining zero performance cost
+        # issues whilst maintaining zero performance cost. The location is
+        # scaled too, so objects keep their spacing in a combined export.
         if scene_props.mesh_export_format in ["GLTF", "USD"]:
             if abs(final_scale_factor - 1.0) > 1e-6:
                 # Set object-level scale (zero-cost, no mesh vertex transformation)
                 obj.scale = (final_scale_factor, final_scale_factor, final_scale_factor)
+                obj.location = obj.location * final_scale_factor
                 final_scale_factor = (
                     1.0  # Don't pass to exporter, already applied to object
                 )
 
-        # Only apply rotation transform - scale will be passed to exporters
-        apply_transforms(obj, apply_rotation=True, apply_scale=False)
-
-        # For FBX, bake the axis conversion + export scale into the geometry now
-        # (fast C-level mesh.transform) so the exporter can run with neutral settings
-        # and skip its slow per-vertex bake_space_transform loop. Mirrors the GLTF/USD
-        # branch above: scale is now in the geometry, so don't pass it to the exporter.
-        # Skipped for the LOD-hierarchy path (prebake_fbx_space=False), which must keep
-        # the exporter's bake to preserve the parent-empty/child relationship.
-        if scene_props.mesh_export_format == "FBX" and prebake_fbx_space:
-            bake_fbx_export_space(
-                obj,
-                scene_props.mesh_export_coord_forward,
-                scene_props.mesh_export_coord_up,
-                final_scale_factor,
-            )
-            final_scale_factor = 1.0
-
         return obj.name, base_name, final_scale_factor
     except Exception as e:
         raise RuntimeError(f"Failed to setup (rename/zero) {obj.name}: {e}") from e
+
+
+def rename_lod_object(obj, base_name, lod_level):
+    """Rename an LOD copy for its level without touching its transforms.
+
+    LOD1 and later are made from an LOD0 object that setup_export_object has
+    already unparented, rotated and scaled. Running setup_export_object again
+    would apply the export scale a second time (and, while the object's
+    matrix_world is stale, the rotation too), so only the name changes here.
+
+    Returns:
+        str: The object's name after renaming (Blender may add a suffix).
+    """
+    obj.name = f"{base_name}_LOD{lod_level:02d}"
+    return obj.name
 
 
 def apply_transforms(
@@ -1697,19 +1736,22 @@ def apply_transforms(
 
 
     try:
-        # Get current matrix components
-        loc, rot, scale = obj.matrix_world.decompose()
+        # Decompose the object's own (local) transform. matrix_world would
+        # include any parent's transform, which is not reset below, and may
+        # be stale until the next depsgraph update.
+        loc, rot, scale = obj.matrix_basis.decompose()
 
-        # Build transform matrix from only the components we want to apply
+        # Build transform matrix from only the components we want to apply,
+        # in Blender's order: location @ rotation @ scale
         transform_matrix = Matrix.Identity(4)
 
         if apply_scale:
             scale_matrix = Matrix.Diagonal((scale.x, scale.y, scale.z, 1.0))
-            transform_matrix = transform_matrix @ scale_matrix
+            transform_matrix = scale_matrix @ transform_matrix
 
         if apply_rotation:
             rot_matrix = rot.to_matrix().to_4x4()
-            transform_matrix = transform_matrix @ rot_matrix
+            transform_matrix = rot_matrix @ transform_matrix
 
         if apply_location:
             loc_matrix = Matrix.Translation(loc)
@@ -1736,58 +1778,92 @@ def apply_transforms(
         raise RuntimeError(f"Transform application failed for {obj.name}") from e
 
 
-def bake_fbx_export_space(obj, axis_forward, axis_up, export_scale):
-    """Pre-bake the FBX axis conversion and export scale into mesh geometry.
+def get_fbx_export_space_matrix(axis_forward, axis_up, export_scale):
+    """Build the matrix that converts Blender space to the chosen FBX space.
 
-    Blender's built-in FBX exporter, when run with ``bake_space_transform=True``,
-    bakes the global matrix (axis conversion + scale) into every vertex and normal
-    using a slow per-vertex Python loop (Blender T39251/T95408). For dense meshes
-    this dominates export time. By baking the identical matrix ourselves via the
-    fast C-level ``mesh.transform()`` (the same primitive ``apply_transforms`` uses),
-    we can then call the exporter with neutral settings (``bake_space_transform=False``,
-    native axes) so it writes the already-baked geometry directly and skips that loop.
-
-    The baked matrix reproduces exactly what the exporter would have baked, so both
-    the axis fix (issue #14) and the Unreal scale fix (issue #9) are preserved. The
-    scale is uniform, so it commutes with the axis rotation and ``mesh.transform()``
-    orients normals correctly without any manual recalculation.
+    Combines the axis conversion (from Blender's Y forward, Z up) with the
+    uniform export scale.
 
     Args:
-        obj (bpy.types.Object): The mesh object to bake into. No-op for non-meshes.
         axis_forward (str): Target FBX forward axis
             (e.g. ``mesh_export_coord_forward``).
         axis_up (str): Target FBX up axis (e.g. ``mesh_export_coord_up``).
-        export_scale (float): Uniform export scale factor to bake into the geometry.
+        export_scale (float): Uniform export scale factor.
 
     Returns:
-        None
-
-    Example:
-        >>> bake_fbx_export_space(obj, "-Z", "Y", 100.0)  # metres -> centimetres
+        mathutils.Matrix: 4x4 conversion matrix.
     """
-    if not obj or obj.type != "MESH" or not obj.data:
-        return
-
     # If forward and up land on the same axis (a degenerate combo the FBX export
     # operator silently auto-corrects via orientation_helper), apply Blender's own
-    # resolution rule - bump the up axis to the next one - so axis_conversion doesn't
+    # resolution rule (bump the up axis to the next one) so axis_conversion doesn't
     # raise and we match what the exporter would have done
     # (bpy_extras.axis_conversion_ensure).
     if axis_forward[-1] == axis_up[-1]:
         axis_up = axis_up[:-1] + "XYZ"[("XYZ".index(axis_up[-1]) + 1) % 3]
 
-    # axis_conversion maps Blender's native space (Y forward, Z up) to the chosen
-    # FBX axes; combine with the uniform export scale into a single bake matrix.
     m_axis = axis_conversion(
         from_forward="Y",
         from_up="Z",
         to_forward=axis_forward,
         to_up=axis_up,
     ).to_4x4()
-    m_bake = m_axis @ Matrix.Scale(export_scale, 4)
+    return m_axis @ Matrix.Scale(export_scale, 4)
 
-    obj.data.transform(m_bake)
-    obj.data.update()
+
+@contextlib.contextmanager
+def baked_fbx_export_space(objects, axis_forward, axis_up, export_scale):
+    """Temporarily convert a set of objects into FBX export space.
+
+    Blender's built-in FBX exporter, when run with ``bake_space_transform=True``,
+    bakes the global matrix (axis conversion + scale) into every vertex and normal
+    using a slow per-vertex Python loop (Blender T39251/T95408). For dense meshes
+    this dominates export time. This does the same conversion with the fast
+    C-level ``mesh.transform()``, so the exporter can run with neutral settings.
+
+    The whole exported hierarchy is converted together: every mesh gets the
+    matrix M baked into its data, and every object's local transform T becomes
+    M @ T @ M^-1. That maps each point p to M @ p, so children (collision
+    meshes, attachment and slot empties) and object locations stay in step
+    with the geometry. Everything is restored on exit, so the same object can
+    be exported again (for example at the next LOD level).
+
+    Args:
+        objects: The objects being exported (parents and their children).
+        axis_forward (str): Target FBX forward axis.
+        axis_up (str): Target FBX up axis.
+        export_scale (float): Uniform export scale factor.
+    """
+    m_bake = get_fbx_export_space_matrix(axis_forward, axis_up, export_scale)
+    m_bake_inv = m_bake.inverted()
+
+    objects = [o for o in dict.fromkeys(objects) if o is not None]
+    saved = [
+        (o, o.matrix_parent_inverse.copy(), o.matrix_basis.copy()) for o in objects
+    ]
+    # Bake each mesh datablock once, even if objects share it
+    meshes = list(
+        {o.data.as_pointer(): o.data for o in objects if o.type == "MESH" and o.data}
+        .values()
+    )
+
+    baked_meshes = []
+    try:
+        for obj, parent_inverse, basis in saved:
+            local = parent_inverse @ basis
+            obj.matrix_parent_inverse = Matrix.Identity(4)
+            obj.matrix_basis = m_bake @ local @ m_bake_inv
+        for mesh in meshes:
+            mesh.transform(m_bake)
+            mesh.update()
+            baked_meshes.append(mesh)
+        yield
+    finally:
+        for mesh in baked_meshes:
+            mesh.transform(m_bake_inv)
+            mesh.update()
+        for obj, parent_inverse, basis in saved:
+            obj.matrix_parent_inverse = parent_inverse
+            obj.matrix_basis = basis
 
 
 def apply_mesh_modifiers(obj, modifier_mode="VISIBLE"):
@@ -2477,33 +2553,33 @@ def save_external_textures(
                             if adjusted_target_size is not None:
                                 pass
 
-                        # Set the save path and format
+                        # Set the save path and format, restoring both (and the
+                        # scene's JPEG quality) afterwards even if saving fails,
+                        # so the user's image is left as it was
                         original_filepath = img_to_save.filepath_raw
-                        img_to_save.filepath_raw = external_path
-                        img_to_save.file_format = format_string
+                        original_format = img_to_save.file_format
+                        scene = bpy.context.scene
+                        original_quality = scene.render.image_settings.quality
+                        try:
+                            img_to_save.filepath_raw = external_path
+                            img_to_save.file_format = format_string
 
-                        # Set JPEG quality if applicable
-                        if format_string == "JPEG" and scene_props:
-                            # Note: Blender's save_render settings affect image saving
-                            scene = bpy.context.scene
-                            original_quality = scene.render.image_settings.quality
-                            scene.render.image_settings.quality = (
-                                scene_props.mesh_export_texture_quality
-                            )
+                            # Set JPEG quality if applicable
+                            # (Blender's render settings affect image saving)
+                            if format_string == "JPEG" and scene_props:
+                                scene.render.image_settings.quality = (
+                                    scene_props.mesh_export_texture_quality
+                                )
 
-                        # Save the image
-                        img_to_save.save()
-
-                        # Restore JPEG quality
-                        if format_string == "JPEG" and scene_props:
+                            img_to_save.save()
+                        finally:
                             scene.render.image_settings.quality = original_quality
-
-                        # Restore original filepath to avoid affecting the scene
-                        img_to_save.filepath_raw = original_filepath
-
-                        # Clean up temporary image
-                        if temp_img:
-                            bpy.data.images.remove(temp_img)
+                            if temp_img:
+                                # Temporary copy: discard rather than restore
+                                bpy.data.images.remove(temp_img)
+                            else:
+                                img_to_save.filepath_raw = original_filepath
+                                img_to_save.file_format = original_format
 
                         # Create a new image that references the external file
                         external_img = bpy.data.images.load(external_path)
@@ -2685,35 +2761,49 @@ def export_object(
             if fmt == "FBX":
                 # Determine object types to export
                 fbx_object_types = {"MESH", "EMPTY"} if include_empties else {"MESH"}
-                bpy.ops.export_scene.fbx(
-                    filepath=export_filepath,
-                    use_selection=True,
-                    # Axis conversion and export scale are already baked into the
-                    # geometry by bake_fbx_export_space (setup_export_object), so run
-                    # the exporter with NEUTRAL settings: bake_space_transform=False
-                    # makes it write the baked geometry raw (fast - skips the slow
-                    # per-vertex bake loop, Blender T39251), native axes add no further
-                    # rotation, and global_scale=1/100 with apply_unit_scale=False +
-                    # FBX_SCALE_NONE cancels the exporter's forced x100 on the node
-                    # while keeping UnitScaleFactor=1.0 in the header (Unreal-correct,
-                    # issue #9). Net output matches the old bake_space_transform path.
-                    global_scale=1.0 / METERS_TO_CENTIMETERS,
-                    axis_forward="Y",
-                    axis_up="Z",
-                    bake_space_transform=False,
-                    apply_unit_scale=False,
-                    apply_scale_options="FBX_SCALE_NONE",
-                    object_types=fbx_object_types,
-                    path_mode="STRIP"
-                    if not scene_props.mesh_export_embed_textures
-                    else "COPY",
-                    embed_textures=scene_props.mesh_export_embed_textures,
-                    mesh_smooth_type=scene_props.mesh_export_smoothing,
-                    use_mesh_modifiers=False,  # Handled by apply_mesh_modifiers
-                    # Off unless "Fast" method: then the exporter triangulates here
-                    # instead of the separate triangulate_mesh pass.
-                    use_triangles=exporter_triangulate,
+                fbx_objects = (
+                    list(bpy.context.selected_objects)
+                    if use_existing_selection
+                    else [obj] + list(extra_objects or [])
                 )
+                with baked_fbx_export_space(
+                    fbx_objects,
+                    scene_props.mesh_export_coord_forward,
+                    scene_props.mesh_export_coord_up,
+                    export_scale,
+                ):
+                    bpy.ops.export_scene.fbx(
+                        filepath=export_filepath,
+                        use_selection=True,
+                        # Axis conversion and export scale are baked into the
+                        # hierarchy by baked_fbx_export_space above, so run the
+                        # exporter with NEUTRAL settings: bake_space_transform=False
+                        # writes the baked geometry raw (fast: skips the slow
+                        # per-vertex bake loop, Blender T39251), native axes add
+                        # no further rotation, and global_scale=1/100 with
+                        # apply_unit_scale=False + FBX_SCALE_NONE cancels the
+                        # exporter's forced x100 on the node while keeping
+                        # UnitScaleFactor=1.0 in the header (issue #9).
+                        # Note: the header's axis fields say Z up / Y forward
+                        # here, unlike the LodGroup export, which writes the
+                        # chosen axes.
+                        global_scale=1.0 / METERS_TO_CENTIMETERS,
+                        axis_forward="Y",
+                        axis_up="Z",
+                        bake_space_transform=False,
+                        apply_unit_scale=False,
+                        apply_scale_options="FBX_SCALE_NONE",
+                        object_types=fbx_object_types,
+                        path_mode="STRIP"
+                        if not scene_props.mesh_export_embed_textures
+                        else "COPY",
+                        embed_textures=scene_props.mesh_export_embed_textures,
+                        mesh_smooth_type=scene_props.mesh_export_smoothing,
+                        use_mesh_modifiers=False,  # Handled by apply_mesh_modifiers
+                        # Off unless "Fast" method: then the exporter triangulates here
+                        # instead of the separate triangulate_mesh pass.
+                        use_triangles=exporter_triangulate,
+                    )
             elif fmt == "OBJ":
                 bpy.ops.wm.obj_export(
                     filepath=export_filepath,
@@ -2960,24 +3050,42 @@ def cleanup_object(obj, obj_name_for_log):
 # --- Preset System Helper Functions ---
 
 
+def get_shipped_preset_directory() -> str:
+    """Get the read-only presets folder that ships inside the extension.
+
+    These files are factory defaults only. Blender replaces the extension
+    folder on every update and it may be read-only, so nothing is ever
+    written here.
+    """
+    addon_dir = os.path.dirname(os.path.realpath(__file__))
+    return os.path.join(addon_dir, PRESET_DIRECTORY_NAME)
+
+
 def get_preset_directory() -> str:
-    """Get the directory path for storing presets, creating it if needed.
+    """Get the writable directory for storing presets, creating it if needed.
+
+    Presets live in the extension's user directory, which Blender keeps
+    across extension updates. When the add-on is installed the legacy way
+    (not as an extension), there is no user directory, so the presets
+    folder beside the add-on is used instead.
 
     Returns:
         Absolute path to the presets directory
 
     Raises:
         ResourceError: If directory cannot be created
-
-    Example:
-        >>> preset_dir = get_preset_directory()
-        >>> "~/.config/blender/4.2/scripts/addons/easymesh_batch_exporter/presets"
     """
-    # Get the addon directory
-    addon_dir = os.path.dirname(os.path.realpath(__file__))
-    preset_dir = os.path.join(addon_dir, PRESET_DIRECTORY_NAME)
+    try:
+        return bpy.utils.extension_path_user(
+            __package__, path=PRESET_DIRECTORY_NAME, create=True
+        )
+    except ValueError:
+        # Not running as an extension (legacy add-on install)
+        pass
+    except OSError as e:
+        raise ResourceError(f"Failed to create preset directory: {e}")
 
-    # Create directory if it doesn't exist
+    preset_dir = get_shipped_preset_directory()
     if not os.path.exists(preset_dir):
         try:
             os.makedirs(preset_dir)
@@ -3081,6 +3189,20 @@ def validate_preset_name(name: str) -> bool:
     return True
 
 
+# Preset bookkeeping properties: these describe which preset is active rather
+# than export settings, so they are never written to or read from a preset.
+# Setting the selector in particular fires load_preset_on_change, which would
+# load a different preset partway through applying this one.
+PRESET_STATE_PROPERTIES = frozenset(
+    {
+        "mesh_export_current_preset",
+        "mesh_export_preset_selector",
+        "mesh_export_preset_modified",
+        "mesh_export_preset_is_builtin",
+    }
+)
+
+
 def serialise_settings_to_dict(settings) -> dict:
     """Convert PropertyGroup to JSON-compatible dictionary.
 
@@ -3112,8 +3234,8 @@ def serialise_settings_to_dict(settings) -> dict:
         ):
             continue
 
-        # Skip the current_preset property to avoid recursion
-        if prop_name == "mesh_export_current_preset":
+        # Skip preset bookkeeping properties
+        if prop_name in PRESET_STATE_PROPERTIES:
             continue
 
         # Skip methods and built-in attributes
@@ -3153,8 +3275,8 @@ def deserialise_settings_from_dict(settings, data: dict) -> None:
     skipped_count = 0
 
     for prop_name, value in data.items():
-        # Skip the current_preset property
-        if prop_name == "mesh_export_current_preset":
+        # Skip preset bookkeeping properties (older presets may contain them)
+        if prop_name in PRESET_STATE_PROPERTIES:
             continue
 
         # Check if property exists on settings
@@ -3192,6 +3314,23 @@ def initialise_builtin_presets() -> None:
         preset_dir = get_preset_directory()
     except ResourceError as e:
         return
+
+    # Seed the user preset folder from the presets shipped with the extension.
+    # Existing files are never overwritten, so user changes survive updates.
+    shipped_dir = get_shipped_preset_directory()
+    if os.path.isdir(shipped_dir) and os.path.realpath(
+        shipped_dir
+    ) != os.path.realpath(preset_dir):
+        for filename in os.listdir(shipped_dir):
+            if not filename.endswith(PRESET_FILE_EXTENSION):
+                continue
+            target = os.path.join(preset_dir, filename)
+            if os.path.exists(target):
+                continue
+            try:
+                shutil.copyfile(os.path.join(shipped_dir, filename), target)
+            except OSError:
+                pass
 
     # Create built-in presets
     for preset_name in builtin_presets.get_builtin_preset_names():
@@ -3549,17 +3688,16 @@ class MESH_OT_batch_export(Operator):
         if self.batch_name.strip():
             layout.separator()
             preview_box = layout.box()
-            # Resolve naming settings (gated by the naming-enabled toggle)
-            prefix, suffix, convention = resolve_naming(scene_props)
-            preview_name = apply_naming_convention(self.batch_name, convention)
-            # Add prefix/suffix preview
-            if prefix:
-                preview_name = f"{prefix}{preview_name}"
-            if suffix:
-                preview_name = f"{preview_name}{suffix}"
-
+            objects_to_export = [
+                obj
+                for obj in context.selected_objects
+                if obj.type in ["MESH", "CURVE", "META"]
+            ]
+            preview_name = batch_export_preview_filename(
+                objects_to_export, scene_props, self.batch_name
+            )
             preview_box.label(
-                text=f"Final filename: {preview_name}.glb", icon="CHECKMARK"
+                text=f"Final filename: {preview_name}", icon="CHECKMARK"
             )
 
     def _validate_export_setup(self, context):
@@ -3674,13 +3812,10 @@ class MESH_OT_batch_export(Operator):
                     # LOD0: Create base copy with all processing
                     lod_obj, temp_metaball_mesh = create_export_copy(obj, context)
 
-                    # Setup object (naming, location, scale). Keep the exporter's own
-                    # bake (prebake_fbx_space=False): this hierarchy is exported as a
-                    # LodGroup empty with parented children, so geometry-only pre-baking
-                    # would desync the empty's node transform from its children.
+                    # Setup object (naming, location, scale). This path exports
+                    # directly below and keeps the FBX exporter's own space bake.
                     (lod_obj_name, base_name, export_scale) = setup_export_object(
-                        lod_obj, obj.name, scene_props, lod_level,
-                        prebake_fbx_space=False,
+                        lod_obj, obj.name, scene_props, lod_level
                     )
 
                     # Apply modifiers if needed
@@ -3703,15 +3838,9 @@ class MESH_OT_batch_export(Operator):
                     lod_obj.data = base_lod_obj.data.copy()
                     context.collection.objects.link(lod_obj)
 
-                    # Only rename for LOD level (scale/location already handled in LOD0)
-                    # Note: We pass the original object name, not the
-                    # LOD0's modified name
-                    # prebake_fbx_space=False: LodGroup hierarchy keeps
-                    # the exporter bake.
-                    (lod_obj_name, _, _) = setup_export_object(
-                        lod_obj, obj.name, scene_props, lod_level,
-                        prebake_fbx_space=False,
-                    )
+                    # Only rename for the LOD level: the copy already carries
+                    # LOD0's scale, rotation and location.
+                    lod_obj_name = rename_lod_object(lod_obj, base_name, lod_level)
 
                     # Apply decimation via the shared helper so the
                     # COLLAPSE-only ratio guard and symmetry handling stay
@@ -3741,18 +3870,15 @@ class MESH_OT_batch_export(Operator):
             attachment_empties = get_attachment_empties(obj, scene_props)
             for empty in attachment_empties:
                 empty_copy = copy_empty_for_export(
-                    empty, lod_objects[0], context, convention
+                    empty, lod_objects[0], context, convention, source_obj=obj
                 )
                 temp_empties.append(empty_copy)
 
             # Create slot empties if enabled - parent to LOD0
             slot_empties = create_slot_empties(obj, scene_props, context)
             for slot_empty in slot_empties:
-                slot_empty.parent = lod_objects[0]
-                # Recalculate local matrix after parenting
-                slot_world = slot_empty.matrix_world.copy()
-                slot_empty.matrix_local = (
-                    lod_objects[0].matrix_world.inverted() @ slot_world
+                attach_export_child(
+                    slot_empty, lod_objects[0], obj, slot_empty.matrix_world.copy()
                 )
                 temp_empties.append(slot_empty)
 
@@ -3768,6 +3894,7 @@ class MESH_OT_batch_export(Operator):
                     idx,
                     context,
                     scene_props,
+                    source_obj=obj,
                 )
                 temp_empties.append(collision_copy)
 
@@ -3882,6 +4009,7 @@ class MESH_OT_batch_export(Operator):
         failed_exports = []
         base_lod_obj = None
         previous_ratio = 1.0
+        base_name = None
         temp_metaball_mesh = None
 
         try:
@@ -3895,7 +4023,7 @@ class MESH_OT_batch_export(Operator):
                         lod_obj, temp_metaball_mesh = create_export_copy(
                             original_obj, context
                         )
-                        (lod_obj_name, _, export_scale) = setup_export_object(
+                        (lod_obj_name, base_name, export_scale) = setup_export_object(
                             lod_obj, original_obj.name, scene_props, lod_level
                         )
                         apply_mesh_modifiers(
@@ -3913,9 +4041,11 @@ class MESH_OT_batch_export(Operator):
                             target_ratio, previous_ratio
                         )
 
-                        # Rename for current LOD
-                        (lod_obj_name, _, export_scale) = setup_export_object(
-                            base_lod_obj, original_obj.name, scene_props, lod_level
+                        # Rename for current LOD only. LOD0 already applied the
+                        # scale, rotation and FBX bake to this object, and
+                        # export_scale still holds LOD0's value.
+                        lod_obj_name = rename_lod_object(
+                            base_lod_obj, base_name, lod_level
                         )
 
                         # Apply progressive decimation
@@ -4014,7 +4144,8 @@ class MESH_OT_batch_export(Operator):
                     # Copy each attachment empty and parent to export object
                     for empty in attachment_empties:
                         empty_copy = copy_empty_for_export(
-                            empty, obj, context, convention
+                            empty, obj, context, convention,
+                            source_obj=original_obj,
                         )
                         temp_empties.append(empty_copy)
 
@@ -4024,11 +4155,9 @@ class MESH_OT_batch_export(Operator):
                     )
                     for slot_empty in slot_empties:
                         # Parent slot empties to export object
-                        slot_empty.parent = obj
-                        # Recalculate local matrix after parenting
-                        slot_world = slot_empty.matrix_world.copy()
-                        slot_empty.matrix_local = (
-                            obj.matrix_world.inverted() @ slot_world
+                        attach_export_child(
+                            slot_empty, obj, original_obj,
+                            slot_empty.matrix_world.copy(),
                         )
                         temp_empties.append(slot_empty)
 
@@ -4045,6 +4174,7 @@ class MESH_OT_batch_export(Operator):
                             idx,
                             context,
                             scene_props,
+                            source_obj=original_obj,
                         )
                         temp_collisions.append(collision_copy)
 
@@ -4169,7 +4299,8 @@ class MESH_OT_batch_export(Operator):
                     )
                     for empty in attachment_empties:
                         empty_copy = copy_empty_for_export(
-                            empty, export_obj, context, convention
+                            empty, export_obj, context, convention,
+                            source_obj=original_obj,
                         )
                         temp_empties.append(empty_copy)
                         processed_objects.append(
@@ -4182,11 +4313,9 @@ class MESH_OT_batch_export(Operator):
                         original_obj, scene_props, context
                     )
                     for slot_empty in slot_empties:
-                        slot_empty.parent = export_obj
-                        # Recalculate local matrix after parenting
-                        slot_world = slot_empty.matrix_world.copy()
-                        slot_empty.matrix_local = (
-                            export_obj.matrix_world.inverted() @ slot_world
+                        attach_export_child(
+                            slot_empty, export_obj, original_obj,
+                            slot_empty.matrix_world.copy(),
                         )
                         temp_empties.append(slot_empty)
                         processed_objects.append(
@@ -4205,6 +4334,7 @@ class MESH_OT_batch_export(Operator):
                             idx,
                             context,
                             scene_props,
+                            source_obj=original_obj,
                         )
                         temp_objects.append(collision_copy)
                         processed_objects.append(

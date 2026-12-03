@@ -673,22 +673,11 @@ def register_properties():
     """Register the property group and create the Scene property.
 
     Creates a pointer property on bpy.types.Scene called 'mesh_exporter' that
-    stores all export settings. Prints verification message to console.
-
-    Raises:
-        Exception: If registration fails, error is caught and printed to console
+    stores all export settings. Registration errors propagate so Blender
+    reports a failed enable rather than leaving the extension half-registered.
     """
-    try:
-        bpy.utils.register_class(MeshExporterSettings)
-        bpy.types.Scene.mesh_exporter = PointerProperty(type=MeshExporterSettings)
-        # Verification
-        test = bpy.types.Scene.bl_rna.properties.get("mesh_exporter")
-        if test:
-            print(f"Successfully registered mesh_exporter: {test}")
-        else:
-            print("Failed to register mesh_exporter property")
-    except Exception as e:
-        print(f"Error registering properties: {e}")
+    bpy.utils.register_class(MeshExporterSettings)
+    bpy.types.Scene.mesh_exporter = PointerProperty(type=MeshExporterSettings)
 
 
 def unregister_properties():
