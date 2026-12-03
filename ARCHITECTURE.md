@@ -1,961 +1,282 @@
-# EasyMesh Batch Exporter - Technical Architecture
+# EasyMesh Batch Exporter: Technical Architecture
 
-This document provides a comprehensive technical overview of the EasyMesh Batch Exporter addon architecture, design patterns, and implementation details.
+How the add-on is put together, for anyone changing the code. It describes structure and
+the reasons behind it; function-level detail lives in the docstrings. Line numbers are
+deliberately left out because they go stale.
 
-## Table of Contents
+This file is kept out of the published package (see `paths_exclude_pattern` in
+`blender_manifest.toml`).
 
-- [System Overview](#system-overview)
-- [Module Structure](#module-structure)
-- [Class Architecture](#class-architecture)
-- [Memory Management System](#memory-management-system)
-- [Resource Management Patterns](#resource-management-patterns)
-- [Error Handling Architecture](#error-handling-architecture)
-- [Performance Optimisation Strategies](#performance-optimisation-strategies)
-- [Code Quality Standards](#code-quality-standards)
-- [Testing Recommendations](#testing-recommendations)
+## Contents
+
+- [Modules](#modules)
+- [The export pipeline](#the-export-pipeline)
+- [Export modes](#export-modes)
+- [Names](#names)
+- [Transforms and the FBX export space](#transforms-and-the-fbx-export-space)
+- [Children: attachment empties, slots and collisions](#children-attachment-empties-slots-and-collisions)
+- [LODs and textures](#lods-and-textures)
+- [Errors and reporting](#errors-and-reporting)
+- [Presets](#presets)
+- [Export indicators](#export-indicators)
+- [Packaging rules](#packaging-rules)
+- [Testing](#testing)
+- [Known limitations](#known-limitations)
 
 ---
 
-## System Overview
+## Modules
+
+| Module | Responsibility |
+| --- | --- |
+| `__init__.py` | Registration only. Order: properties, built-in presets, operator and panel classes, export indicators. Unregistration runs in reverse. |
+| `properties.py` | `MeshExporterSettings` (stored at `bpy.types.Scene.mesh_exporter`) and the preset selector's item cache. |
+| `operators.py` | Everything that exports: helpers, the pipeline, `MESH_OT_batch_export`, and the preset operators. By far the largest module. |
+| `panels.py` | The sidebar panels in the 3D Viewport ("Exporter" tab). Reads state, never changes it. |
+| `export_indicators.py` | Viewport colour markers for recently exported objects, driven by a timer. |
+| `builtin_presets.py` | Factory data for the Godot, Unity and Unreal presets. |
+| `presets/` | The same presets as JSON, shipped as seed files. Must match `builtin_presets.py`. |
+
+There is no logging. User feedback goes through `self.report()` in operators only. A
+module-level logger was one of the reasons the extension was once delisted, so do not add
+one back.
+
+---
+
+## The export pipeline
+
+Every export mode runs the same steps and differs only in how LODs are laid out and how
+the file is written. The shared pieces are:
+
+- **`ExportItem`**: holds the temporary objects made for one source object (the export
+  copy, attachment and slot empties, collision copies, LOD objects, other temporaries) and
+  removes them all in `cleanup()`. The user's object is never modified.
+- **`_prepare_item`**: makes the export copy. In order: copy the object (curves and
+  metaballs are converted to meshes), apply modifiers, name it and bake its transform
+  (`setup_export_object`), triangulate. Modifiers go first so they evaluate in the
+  object's own local space, as they do in the viewport.
+- **`attach_export_children`**: adds copies of attachment empties, generated slot empties
+  and collision meshes as children of the export copy.
+- **`make_lod_object`**: builds one LOD level, either in place or as a separate copy.
+- **`export_object`**: writes one object (plus any extra objects) to a file in the chosen
+  format.
+
+`MESH_OT_batch_export.execute` does the following:
+
+1. `_validate_export_setup`: checks the path and selection, and drops recognised collision
+   children from the list so they are never exported on their own.
+2. `_check_filename_clashes`: cancels before writing anything if two objects would
+   produce the same file name (compared case-insensitively).
+3. Records the selection and active object.
+4. Runs the per-object method for the mode (see below). An exception from one object is
+   recorded as a failure and the loop carries on.
+5. Restores the selection in a `finally` block.
+6. Reports each failure and warning, then a summary.
+
+---
+
+## Export modes
+
+| Mode | When | Method | Output |
+| --- | --- | --- | --- |
+| Single | LODs off | `_process_single_export` | One file per object |
+| Per-file LOD | LODs on, hierarchy off | `_process_lod_export` | `<name>_LOD00`, `_LOD01`, ... one file each |
+| LOD group | LODs on, hierarchy on (FBX only) | `_process_object_hierarchy_export` | `<name>_LODGroup.fbx`: a parent empty tagged as an FBX `LodGroup` with every LOD beneath it |
+| Combined glTF | glTF, batch mode "combine", more than one object | `_process_batch_gltf_export` | One file holding every object |
+
+Per-file LOD and combined glTF build LODs progressively (each from the previous one) via
+`_add_progressive_lods`. The LOD group mode decimates each level from the full mesh.
+
+---
+
+## Names
+
+**File and object names** come from `resolve_export_base_name`, which applies the prefix,
+suffix and engine convention when the Naming Convention panel is enabled
+(`resolve_naming`), and only sanitises the name otherwise.
+
+| Convention | Style | Example |
+| --- | --- | --- |
+| (off) | Sanitised only | `My/Mesh*Name` to `My_Mesh_Name` |
+| Godot | snake_case | `MyMeshName` to `my_mesh_name` |
+| Unity | Capitalised_Words | `my mesh name` to `My_Mesh_Name` |
+| Unreal | PascalCase, known prefixes kept | `SM_my_cool_mesh` to `SM_MyCoolMesh` |
+
+**The unique-name problem.** Blender does not allow two datablocks with the same name, so
+an export copy cannot simply take the name its source object already holds. The copy
+would be written to the file as `Name.001`. Two helpers solve this:
+
+- `set_export_name(obj, name)` stores the wanted name in a custom property rather than
+  renaming straight away.
+- `exact_export_names(objects)` is a context manager used around the exporter call. It
+  temporarily moves the user's datablock aside, gives the copy (and its mesh data) the
+  exact name, and puts everything back on exit. A name already held by another object in
+  the same export is left alone, so the second gets Blender's usual numeric suffix
+  rather than the temporary one.
+
+---
+
+## Transforms and the FBX export space
+
+`bake_object_transform` unparents the export copy and bakes its world rotation, scale and
+shear into the mesh, keeping only the world location. Constraints and animation are
+removed from the copy afterwards so the exporter cannot apply them a second time.
+
+`transform_mesh_data` is the one place meshes are transformed. It handles two cases
+`Mesh.transform` does not:
+
+- **Mirroring** (negative determinant): the faces are flipped as well, or the mesh would
+  turn inside out.
+- **Custom normals**: under mirroring, non-uniform scale or shear they are read,
+  transformed by the inverse transpose and written back to the right corners. Under a
+  rotation with uniform positive scale Blender keeps them in step on its own, so they are
+  left untouched. This matters for speed: writing custom normals costs far more than the
+  transform itself on a dense mesh.
+
+**FBX.** `baked_fbx_export_space` converts the whole exported hierarchy into the target
+axis system and scale before the exporter runs, then restores it. Every mesh gets the
+conversion matrix M baked in, and every object's local transform T becomes M T M^-1, so
+children stay in step with the geometry. The exporter is then run with neutral settings
+(`use_space_transform=False`, `bake_space_transform=False`, `apply_unit_scale=False`,
+`FBX_SCALE_NONE`, `global_scale=1/100`), which keeps `UnitScaleFactor` at 1.0 so Unreal
+imports at the right size. Both the per-object path and the LOD group path use it; do not
+let them drift apart again.
+
+---
+
+## Children: attachment empties, slots and collisions
+
+These are exported in the same file as their render mesh so the engine binds them on
+import. Only FBX and glTF keep the node hierarchy this needs.
+
+- **Attachment empties**: empty children of the source, all of them or only those with a
+  prefix (default `attach_`).
+- **Slot empties**: generated at the positions of child meshes (default prefix `slot_`).
+- **Collision meshes**: mesh children found by `get_collision_meshes`, either by prefix
+  (`UCX_`, `UBX_`, `USP_`, `UCP_`, which sets the shape) or all mesh children.
+
+Collision names follow `mesh_export_collision_profile`:
+
+| Profile | Result |
+| --- | --- |
+| None | The collision keeps its authored name |
+| Unreal | Shape prefix and index, for example `UCX_MyMesh_00` |
+| Godot | `-convcolonly` or `-convcol` suffix (all shapes export as convex) |
+| Custom | User prefix and suffix, with no index |
+
+---
+
+## LODs and textures
+
+LODs are made with the Decimate modifier (`apply_decimate_modifier`), with optional
+symmetry. `lod_ratios` reads the per-level ratios; `calculate_progressive_ratio` turns a
+target ratio into the ratio to apply to the previous level.
+
+When texture resizing is on, `save_external_textures` writes downscaled copies for LOD1
+and later, keeping aspect ratio, never upscaling, keeping PNG for alpha and HDR formats
+for high dynamic range, and optionally holding normal maps at a higher resolution.
+Material references are pointed at the resized images for the export and restored
+afterwards (`restore_material_references`).
+
+---
+
+## Errors and reporting
 
 ```text
-┌────────────────────────────────────────────────────────────┐
-│                      Blender API                           │
-│  (bpy.types, bpy.ops, bpy.data, bpy.context, bpy.props)    │
-└──────────────────────┬─────────────────────────────────────┘
-                       │
-       ┌───────────────┴───────────────┐
-       │       __init__.py             │  Registration & Lifecycle
-       │    (Entry Point)              │
-       └───────────┬───────────────────┘
-                   │
-     ┌─────────────┼─────────────┬──────────────┐
-     │             │             │              │
-     ▼             ▼             ▼              ▼
-┌──────────┐  ┌──────────┐  ┌────────┐   ┌──────────────┐
-│Properties│  │Operators │  │Panels  │   │Export        │
-│          │  │          │  │        │   │Indicators    │
-│PropertyG │  │MESH_OT_  │  │UI      │   │Timer System  │
-│roups     │  │batch_    │  │Panels  │   │Visual        │
-│& Types   │  │export    │  │        │   │Feedback      │
-└──────────┘  └──────────┘  └────────┘   └──────────────┘
-     │             │             │              │
-     └─────────────┴─────────────┴──────────────┘
-                   │
-         ┌─────────┴──────────┐
-         │  Utility Classes   │
-         │  - MemoryManager   │
-         │  - MeshOperations  │
-         │  - Context Mgrs    │
-         │  - Exception Types │
-         └────────────────────┘
+MeshExportError
+├── ValidationError     Bad input; reported as a warning, export cancelled
+├── ResourceError       Path, file or preset problems
+├── ProcessingError     A mesh operation failed
+└── ExportFormatError   The format exporter failed or wrote no file
 ```
 
-**Architecture Principles:**
-
-1. **Separation of Concerns**: Each module has a single, well-defined responsibility
-2. **Resource Safety**: Context managers ensure cleanup even on exceptions
-3. **Memory Efficiency**: Adaptive garbage collection and threshold-based optimisation
-4. **Type Safety**: Type hints on critical functions for IDE support and maintainability
-5. **Error Recovery**: Custom exception hierarchy with user-friendly messaging
+- Failures are collected as `(name, reason)` pairs, with the reason shortened by
+  `describe_error`, and each is reported to the user. They are never swallowed.
+- Problems that do not stop an export (a modifier that could not be applied, for example)
+  go into the operator's warnings list and are reported the same way.
+- `export_object` raises rather than returning a flag, and checks that the exporter
+  really wrote a file.
+- Catch specific exception types. Broad `except Exception` is kept only at the outer
+  per-object boundary, where one object's failure must not stop the batch.
 
 ---
 
-## Module Structure
+## Presets
 
-### `__init__.py` - Entry Point & Registration
+A preset is a JSON file holding the whole settings state, including the format.
 
-**Responsibility**: Addon lifecycle management
+- **Storage**: `get_preset_directory` returns the extension's user folder, which Blender
+  keeps across updates. The `presets/` folder inside the package is read-only seed data;
+  `initialise_builtin_presets` copies from it on registration without overwriting
+  anything that exists.
+- **Built-in presets** (Godot, Unity, Unreal) can be reset to the data in
+  `builtin_presets.py` but not renamed or deleted.
+- **Reading**: `read_preset_settings` caches by file and, for built-in presets, overlays
+  the file on the factory defaults so settings added in a later version get a value.
+  `clear_preset_settings_cache` must be called whenever a preset file changes.
+- **Modified indicator**: the panel calls `settings_match_preset` on every draw, which
+  compares the live settings with the preset (floats with a tolerance). No "modified"
+  flag is stored.
 
-**Key Functions:**
-
-- `register()`: Registers all classes, properties, and timers
-- `unregister()`: Cleans up and unregisters everything
-- Logger setup with handler deduplication
-
-**Registration Order** (Important for dependencies):
-
-1. Properties (`properties.register_properties()`)
-2. Operators (`operators` module classes)
-3. Panels (`panels` module classes)
-4. Export Indicators (`export_indicators.register()`)
-5. Timer registration (done by export_indicators)
-
-**Logger Configuration:**
-
-```python
-logger.handlers.clear()  # Prevents accumulation on reload
-logger.propagate = False  # Prevents duplicate logs
-```
+When adding a setting, add it to `builtin_presets.py` and regenerate the three JSON files
+so they stay equal.
 
 ---
 
-### `properties.py` - Data Storage
+## Export indicators
 
-**Responsibility**: Define all user-configurable settings
+After a successful export, `mark_object_as_exported` stamps the source object with a
+timestamp and tints it in the viewport: green for the first minute, yellow up to five
+minutes, then back to its original colour.
 
-**Main Class**: `MeshExporterSettings(PropertyGroup)`
-
-**Property Categories:**
-
-1. **Export Settings**: Path, format, scale, units, coordinate system
-2. **Transform Options**: Zero location, smoothing, triangulation
-3. **Modifier Control**: None/Visible/Render application modes
-4. **File Naming**: Prefix/suffix, naming conventions (Godot/Unity/Unreal)
-5. **LOD Settings**: Generation, hierarchy export, decimation ratios
-6. **Texture Options**: Resizing, compression, normal map preservation
-7. **Visual Feedback**: Export indicators toggle
-
-**Storage Location**: `bpy.types.Scene.mesh_exporter`
-
-**Update Callbacks**:
-
-- `clear_indicators_if_disabled()`: Automatically clears indicators when checkbox unchecked
+- A persistent `bpy.app.timers` callback updates statuses and redraws.
+- A short-lived cache of stamped objects avoids scanning every object on each tick.
+- State lives in custom properties on the object (`mesh_export_timestamp`,
+  `mesh_export_status`, `mesh_exporter_original_colour`), so it is saved with the file.
+- Turning the option off clears every indicator at once.
 
 ---
 
-### `operators.py` - Core Export Logic
+## Packaging rules
 
-**Responsibility**: Implement all export operations and utility functions
+Only runtime code ships. See `CLAUDE.md` for the full rules; in short:
 
-**Size**: ~2600 lines (largest module)
-
-**Key Components:**
-
-#### Constants (Lines 34-69)
-
-```python
-LARGE_MESH_THRESHOLD = 500000          # Basic optimisation trigger
-VERY_LARGE_MESH_THRESHOLD = 1000000    # Aggressive GC trigger
-DEFAULT_GC_INTERVAL = 5.0              # GC throttle interval
-MAX_FILENAME_LENGTH = 100              # Cross-platform filename limit
-UNREAL_KNOWN_PREFIXES = {SM_, SK_, BP_, ...}  # UE naming prefixes
-```
-
-#### Custom Exceptions (Lines 72-106)
-
-```python
-MeshExportError          # Base exception
-├── ValidationError      # Input validation failures
-├── ResourceError        # File/path/resource issues
-├── ProcessingError      # Mesh processing failures
-└── ExportFormatError    # Format-specific errors
-```
-
-#### Utility Classes (Lines 135-249)
-
-- `MemoryManager`: Adaptive garbage collection with configurable intervals
-- `MeshOperations`: Safe mesh operations with context validation
-
-#### Context Managers (Lines 112-130)
-
-- `temporary_mesh()`: Safe mesh data cleanup
-- `temporary_object()`: Automatic object deletion
-- `temporary_image_file()`: Temp file management
-- `temp_selection_context()`: Selection state restoration
-
-#### Core Functions
-
-- `create_export_copy()`: Duplicate objects safely (with metaball conversion)
-- `apply_mesh_modifiers()`: Apply modifiers based on visibility mode
-- `triangulate_mesh()`: Convert quads/ngons to triangles
-- `apply_naming_convention()`: Game engine specific name transformations
-- `setup_export_object()`: Rename, scale, and prepare for export
-- `get_collision_meshes()`: Detect collision mesh children (shape from `UCX_`/`UBX_`/`USP_`/`UCP_` prefix, or all children in ALL mode)
-- `resolve_collision_profile()`: Return the active collision convention (NONE/UNREAL/GODOT/CUSTOM)
-- `apply_collision_naming()`: Build the collision's exported name per convention (NONE keeps the original name)
-- `copy_collision_for_export()`: Copy, rename, and parent a collision mesh to its render mesh
-
-#### Main Operator: `MESH_OT_batch_export` (Lines 2129+)
-
-**Methods:**
-
-- `poll()`: Enable only when valid objects selected
-- `_validate_export_setup()`: Input validation and path checking
-- `_process_lod_export()`: LOD-specific processing logic
-- `_process_single_export()`: Non-LOD export processing
-- `_process_object_hierarchy_export()`: FBX LOD hierarchy export
-- `_generate_export_report()`: Result reporting and messaging
-- `execute()`: Main entry point with error handling
+- Test, lint, CI and editor configuration must be physically absent from the repository
+  at build time, not just listed in `paths_exclude_pattern`.
+- No logging set up at module level.
+- Before publishing, build with `blender --command extension build` and check the zip
+  holds only the runtime `.py` modules, `presets/`, `LICENSE` and `README.md`.
 
 ---
 
-### `panels.py` - User Interface
+## Testing
 
-**Responsibility**: Render UI panels in 3D Viewport sidebar
+There is no test suite in the repository, by design (see above). Changes are checked with
+scripts kept outside it, run in headless Blender:
 
-**Panel Hierarchy:**
-
-```text
-MESH_PT_exporter_panel (Main)
-├── MESH_PT_exporter_format_sub_panel
-├── MESH_PT_exporter_transform_sub_panel
-├── MESH_PT_exporter_naming_sub_panel
-├── MESH_PT_exporter_lod_sub_panel (Collapsible)
-├── MESH_PT_exporter_panel_empties (Attachment Points, FBX/glTF only)
-├── MESH_PT_exporter_panel_collisions (Collision Meshes, FBX/glTF only)
-└── MESH_PT_exporter_recent_sub_panel (with indicators toggle)
+```sh
+blender -b --factory-startup --python /path/outside/repo/test_script.py
 ```
 
-**Visibility Rules:**
+The approach that has caught the most regressions is a fingerprint comparison: export a
+set of scenarios, re-import each file, and compare names, parents, world matrices, vertex
+and polygon counts, bounds, materials and normals with a run from before the change. Also
+compare the scene itself before and after, to catch leaked objects, changed selection and
+leftover custom properties.
 
-- Only shown in Object mode
-- Located in 3D Viewport sidebar under "Exporter" tab
-- LOD panel collapses when disabled
-- Recent exports panel only visible when indicators enabled
-
-**Dynamic Button Text**:
-
-```python
-"Export Collection" if is_collection else "Export Object(s)"
-```
+Scenarios worth covering: every format; every export mode; centimetre and metre units
+with different axis settings; Zero Location on and off; mirrored objects and custom
+normals; shape keys; curves and metaballs; attachment empties, slots and collisions under
+each collision profile; two objects that would produce the same name.
 
 ---
 
-### `export_indicators.py` - Visual Feedback System
-
-**Responsibility**: Viewport colour indicators for exported objects
-
-**Architecture:**
-
-#### Status System
-
-```python
-class ExportStatus(Enum):
-    FRESH = 0  # Green, < 1 minute
-    STALE = 1  # Yellow, < 5 minutes
-    NONE = 2   # Expired/cleared
-```
-
-#### Timer System (Lines 431-474)
-
-- Interval: 5 seconds
-- Persistent: Survives file reloads
-- Function: `update_timer_callback()`
-- Updates all object statuses and triggers viewport redraws
-
-#### Caching System (Lines 314-360)
-
-**Purpose**: Avoid scanning all scene objects every tick
-
-```python
-_exported_objects_cache = []
-_cache_last_update = 0
-_cache_update_interval = 10.0  # Refresh every 10 seconds
-```
-
-**Cache Validation**: `_is_valid_object()` filters out deleted objects using `ReferenceError` detection
-
-#### Custom Properties Stored on Objects
-
-- `mesh_export_timestamp`: Export time (float)
-- `mesh_export_status`: Current status (int)
-- `mesh_exporter_original_colour`: Saved viewport colour (list[float])
-
----
-
-## Collision Mesh Export
-
-Custom collision meshes are exported into the **same file** as their render mesh so the
-target engine binds them on import. The design mirrors the attachment-empties feature: a
-collision is a MESH child of the render object that rides along in the export selection
-rather than being written as its own file.
-
-**Pipeline:**
-
-1. `_validate_export_setup()` removes recognised collision children from the standalone
-   export list (so a selected `UCX_*` child is never exported on its own).
-2. Each export path (`_process_single_export`, `_process_batch_gltf_export`,
-   `_process_object_hierarchy_export`) calls `get_collision_meshes()` for the current
-   render object and `copy_collision_for_export()` for each result, parenting the copy to
-   the render object (or LOD0 in hierarchy mode).
-3. The collision copies are added to the export selection. For single-object exports they
-   are passed via the new `export_object(extra_objects=...)` parameter, which also fixed a
-   latent bug where attachment empties were dropped in single-object mode (the temp
-   selection previously selected only the render mesh).
-
-**Naming** is driven by the collision convention (`mesh_export_collision_profile`), chosen
-explicitly (typically via the active preset):
-
-- **NONE** → keep the collision's original authored name (default)
-- **UNREAL** → `UCX_/UBX_/USP_/UCP_` prefix + `_NN` index (e.g. `UCX_MyMesh_00`)
-- **GODOT** → `-convcolonly` / `-convcol` suffix (Godot has no primitive shapes, so all
-  shapes export as convex)
-- **CUSTOM** → user-defined prefix + suffix
-
-Detection (`mesh_export_collision_filter`) is either **PREFIXED** (only `UCX_`/`UBX_`/
-`USP_`/`UCP_` children, prefix sets the shape) or **ALL** (every mesh child, convex). Only
-FBX and glTF carry the node hierarchy needed; the panel and logic are gated to those.
-
----
-
-## Class Architecture
-
-### Exception Hierarchy
-
-```text
-Exception
-└── MeshExportError (Base)
-    ├── ValidationError    - User input errors (non-critical)
-    ├── ResourceError      - File/path issues (critical)
-    ├── ProcessingError    - Mesh operation failures (critical)
-    └── ExportFormatError  - Format-specific errors (critical)
-```
-
-**Usage Pattern:**
-
-```python
-try:
-    # Risky operation
-except ValidationError as e:
-    self.report({'WARNING'}, str(e))
-    return {'CANCELLED'}
-except (ResourceError, ProcessingError) as e:
-    self.report({'ERROR'}, str(e))
-    logger.error(f"Critical error: {e}", exc_info=True)
-    return {'CANCELLED'}
-```
-
----
-
-### MemoryManager Class
-
-**Purpose**: Centralised garbage collection throttling to prevent stutter
-
-**Class Variables:**
-
-```python
-_last_gc_time: float = 0               # Timestamp of last GC
-_gc_interval: float = DEFAULT_GC_INTERVAL  # Min seconds between GC
-_pending_cleanup: bool = False         # Deferred cleanup flag
-_adaptive_mode: bool = True            # Adjust interval by mesh size
-```
-
-**Methods:**
-
-#### `set_gc_interval(interval: float) -> None`
-
-Configure minimum GC interval (must be positive)
-
-#### `set_adaptive_mode(enabled: bool) -> None`
-
-Enable/disable automatic interval adjustment based on mesh size
-
-#### `request_cleanup(force: bool = False, poly_count: int = 0) -> None`
-
-Request GC with optional throttling bypass
-
-**Adaptive Interval Logic:**
-
-```python
-if poly_count > VERY_LARGE_MESH_THRESHOLD:   # 1M+
-    effective_interval = max(2.0, gc_interval * 0.5)  # More frequent
-elif poly_count > LARGE_MESH_THRESHOLD:      # 500K+
-    effective_interval = max(3.0, gc_interval * 0.75)
-```
-
-**Rationale**: Very large meshes benefit from more aggressive GC to prevent 
-OOM errors, while normal meshes use longer intervals to avoid performance hits.
-
----
-
-### MeshOperations Class
-
-**Purpose**: Utility methods for safe mesh and object operations
-
-**Methods:**
-
-#### `update_mesh_data(obj, with_memory_cleanup=False) -> None`
-
-Updates mesh and optionally triggers GC for large meshes
-
-- Calls `obj.data.update()`
-- If cleanup enabled and poly_count > threshold: 
-calls `MemoryManager.request_cleanup(poly_count)`
-
-#### `update_view_layer() -> None`
-
-Updates view layer with exception handling
-
-- Wraps `bpy.context.view_layer.update()`
-- Logs warnings on failure (doesn't crash)
-
-#### `safe_operator_call(operator_func, error_msg, **kwargs) -> Tuple[bool, Optional[set]]`
-
-**New in v1.4**: Context-validated operator calls
-
-**Purpose**: Prevents crashes when operators called from CLI/background mode
-
-**Implementation:**
-
-```python
-if not bpy.context.view_layer:
-    logger.warning(f"{error_msg}: No valid context available")
-    return (False, None)
-result = operator_func(**kwargs)
-return (True, result)
-```
-
-**Usage:**
-
-```python
-success, result = MeshOperations.safe_operator_call(
-    bpy.ops.object.duplicate_move_linked,
-    "Failed to duplicate object",
-    OBJECT_OT_duplicate={"linked": True, "mode": 'TRANSLATION'}
-)
-if not success:
-    raise ProcessingError("Duplication failed")
-```
-
-#### `safe_mode_set(obj, mode) -> bool`
-
-Changes object mode with error handling
-
-- Uses `safe_operator_call()` internally
-- Returns True on success, False on failure
-
----
-
-## Memory Management System
-
-### Threshold-Based Strategy
-
-| Poly Count | Strategy   | GC Interval      | Actions                      |
-| ---------- | ---------- | ---------------- | ---------------------------- |
-| < 500K     | Normal     | 5.0s (default)   | Standard processing          |
-| 500K - 1M  | Optimised  | 3.75s (adaptive) | Pre-cleanup, throttled GC    |
-| 1M+        | Aggressive | 2.5s (adaptive)  | Frequent GC, memory warnings |
-
-### Memory Optimisation Flow
-
-```text
-Mesh Detection
-     │
-     ▼
-Check poly_count > LARGE_MESH_THRESHOLD?
-     │
-     ├─ No ──► Normal processing
-     │
-     └─ Yes ──► Log "Applying memory optimisation"
-                 │
-                 ▼
-                 call optimise_for_large_mesh(obj)
-                 │
-                 ▼
-                 MeshOperations.update_mesh_data(obj, with_memory_cleanup=True)
-                 │
-                 ▼
-                 MemoryManager.request_cleanup(poly_count=poly_count)
-                 │
-                 ▼
-                 Adaptive interval calculation
-                 │
-                 ▼
-                 Throttled gc.collect()
-```
-
-### Memory Cleanup Triggers
-
-1. **Large Mesh Detection**: Automatic when object > 500K polygons
-2. **Modifier Application**: Every 3 modifiers during processing
-3. **LOD Generation**: Between each LOD level
-4. **Post-Export**: After each object completes
-5. **Pending Cleanup**: Deferred GC executed when safe
-
----
-
-## Resource Management Patterns
-
-### Context Manager Pattern (RAII)
-
-All temporary resources use context managers to guarantee cleanup:
-
-```python
-@contextlib.contextmanager
-def temporary_object(obj: Optional[Object], name: Optional[str] = None) -> Iterator[Optional[Object]]:
-    """Ensures object deletion even on exceptions"""
-    try:
-        yield obj
-    finally:
-        cleanup_object(obj, name or obj.name if obj else "unknown")
-```
-
-**Usage:**
-
-```python
-with temporary_object(duplicate_obj) as temp:
-    # Process temp object
-    # Cleanup guaranteed even if exception raised
-```
-
-### to_mesh() / to_mesh_clear() Pattern
-
-**Critical Pattern**: 
-Always pair `to_mesh()` with `to_mesh_clear()` in try/finally
-
-**Correct Implementation:**
-
-```python
-depsgraph = context.evaluated_depsgraph_get()
-obj_eval = obj.evaluated_get(depsgraph)
-try:
-    mesh = obj_eval.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
-    # Process mesh...
-finally:
-    # ALWAYS clean up, even on exception
-    obj_eval.to_mesh_clear()
-```
-
-**Rationale**: Failure to call `to_mesh_clear()` causes memory leaks 
-that accumulate with repeated exports.
-
-### BMesh Cleanup Pattern
-
-**Always free BMesh objects:**
-
-```python
-bm = bmesh.new()
-try:
-    # BMesh operations...
-    bm.to_mesh(output_mesh)
-finally:
-    bm.free()  # Critical - prevents memory leak
-```
-
----
-
-## Error Handling Architecture
-
-### Exception Flow Diagram
-
-```text
-Operation Starts
-     │
-     ▼
-Try Block
-     │
-     ├──► ValidationError ──► Log warning ──► Report to user ──► Return CANCELLED
-     │
-     ├──► ResourceError ───► Log error ───► Report to user ──► Return CANCELLED
-     │
-     ├──► ProcessingError ─► Log error ───► Report to user ──► Return CANCELLED
-     │
-     ├──► ExportFormatError► Log error ───► Report to user ──► Return CANCELLED
-     │
-     └──► Success ──────────► Log info ────► Report success ──► Return FINISHED
-```
-
-### User-Facing Error Messages
-
-**Best Practices:**
-
-1. **Be Specific**: "Collection 'Trees' contains no valid mesh objects. 
-    Skipped 3 unsupported object(s)."
-2. **Include Context**: "Failed to duplicate object 'Cube.001': 
-    No valid context available"
-3. **Suggest Action**: "Cannot create export directory '/invalid/path': 
-    Permission denied"
-4. **Track Skipped Items**: Maintain list of skipped objects with reasons
-
-**Example:**
-
-```python
-skipped_objects = []
-for obj in collection.objects:
-    if unsupported(obj):
-        skipped_objects.append((obj.name, reason))
-
-if skipped_objects:
-    summary = ", ".join([f"'{name}' ({reason})" for name, 
-    reason in skipped_objects])
-    logger.warning(f"Skipped {len(skipped_objects)} object(s): {summary}")
-```
-
----
-
-## Performance Optimisation Strategies
-
-### 1. Caching System
-
-**Export Indicators Cache:**
-
-```python
-_exported_objects_cache = []          # Cached object list
-_cache_last_update = 0                # Last refresh timestamp
-_cache_update_interval = 10.0         # Refresh every 10 seconds
-```
-
-**Cache Invalidation:**
-
-- Time-based: Refresh every 10 seconds
-- Event-based: Cleared when new object exported
-- Validation: Filters out deleted objects on each access
-
-### 2. Progressive LOD Building
-
-**Old Approach** (Memory-intensive):
-
-```text
-LOD0 ──┐
-       ├──► LOD1
-       ├──► LOD2
-       ├──► LOD3
-       └──► LOD4
-```
-
-**New Approach** (Memory-efficient):
-
-```text
-LOD0 ──► LOD1 ──► LOD2 ──► LOD3 ──► LOD4
-```
-
-**Benefits:**
-
-- 60% less memory usage
-- 40-50% faster processing
-- Each LOD built from previous, not from base
-
-### 3. Operator Context Validation
-
-**Problem**: Operators crash when called without valid context 
-(CLI mode, background)
-
-**Solution**: Validate context before every operator call
-
-```python
-if not bpy.context.view_layer:
-    return (False, None)  # Fail gracefully
-```
-
-### 4. Adaptive Garbage Collection
-
-**Static Interval Issues:**
-
-- Too short: Performance stutter
-- Too long: OOM on large meshes
-
-**Adaptive Solution:**
-
-```python
-if poly_count > 1M:
-    interval = 2.5s  # Aggressive
-elif poly_count > 500K:
-    interval = 3.75s  # Moderate
-else:
-    interval = 5.0s  # Normal
-```
-
----
-
-## Code Quality Standards
-
-### Type Hints
-
-**Coverage**: 15+ critical functions
-
-**Examples:**
-
-```python
-def temporary_mesh(mesh_data: Optional[Mesh], name: str = "temp_mesh") -> Iterator[Optional[Mesh]]:
-
-def optimise_for_large_mesh(obj: Optional[Object]) -> bool:
-
-def sanitise_filename(name: str) -> str:
-
-def apply_naming_convention(name: str, convention: str) -> str:
-
-class MemoryManager:
-    _last_gc_time: float = 0
-    _gc_interval: float = DEFAULT_GC_INTERVAL
-```
-
-**Benefits:**
-
-- IDE autocomplete and type checking
-- Self-documenting function signatures
-- Catch type errors during development
-
-### Constants and Magic Numbers
-
-**All magic numbers extracted to named constants:**
-
-```python
-LARGE_MESH_THRESHOLD = 500000
-VERY_LARGE_MESH_THRESHOLD = 1000000
-DEFAULT_GC_INTERVAL = 5.0
-MAX_FILENAME_LENGTH = 100
-FILENAME_TRUNCATE_SUFFIX = "..."
-
-UNREAL_KNOWN_PREFIXES = {
-    'SM',   # Static Mesh
-    'SK',   # Skeletal Mesh
-    'BP',   # Blueprint
-    # ... etc
-}
-```
-
-**Rationale Comments:**
-
-```python
-# These values are based on typical workstation memory (16-32GB) and
-# observed performance characteristics during mesh processing operations.
-# At 500K+ polygons, memory fragmentation becomes noticeable.
-# At 1M+ polygons, aggressive GC prevents out-of-memory errors.
-```
-
-### Documentation Standards
-
-**Docstring Style**: Google-style
-
-**Example:**
-
-```python
-def apply_naming_convention(name: str, convention: str) -> str:
-    """
-    Apply specific naming convention to a filename.
-
-    Args:
-        name: The name to convert
-        convention: The convention to apply 
-        ("DEFAULT", "GODOT", "UNITY", "UNREAL")
-
-    Returns:
-        The converted name
-
-    Examples:
-        >>> apply_naming_convention("MyMeshObject", "GODOT")
-        'my_mesh_object'
-        >>> apply_naming_convention("my mesh object", "UNITY")
-        'My_Mesh_Object'
-    """
-```
-
-**Inline Comments for Complex Logic:**
-
-```python
-# Complex regex pattern breaks down as follows:
-#   [A-Z]*[a-z]+      - Matches camelCase words (e.g., "camel" in "camelCase")
-#   [A-Z]+(?=[A-Z][a-z]|\b) - Matches acronyms (e.g., "FBX" in "FBXLoader")
-#   [A-Z]             - Matches single uppercase letters
-#   [0-9]+            - Matches numeric sequences (e.g., "123" in "mesh123")
-# Example: "FBXLoaderV2" -> ["FBX", "Loader", "V", "2"]
-words = re.findall(r'[A-Z]*[a-z]+|[A-Z]+(?=[A-Z][a-z]|\b)|[A-Z]|[0-9]+', temp_name)
-```
-
----
-
-## Naming Convention Implementation
-
-### Supported Conventions
-
-| Convention | Output Style       | Example Transform               |
-| ---------- | ------------------ | ------------------------------- |
-| DEFAULT    | Basic sanitisation | `My/Mesh*Name` → `My_Mesh_Name` |
-| GODOT      | snake_case         | `MyMeshName` → `my_mesh_name`   |
-| UNITY      | Capitalised_Words  | `my mesh name` → `My_Mesh_Name` |
-| UNREAL     | PascalCase         | `my_mesh_name` → `MyMeshName`   |
-
-`DEFAULT` is no longer a user-facing enum item. The naming feature is gated by the
-`mesh_export_naming_enabled` toggle (the **Naming Convention** sub-panel header
-checkbox). When the toggle is off, `resolve_naming()` returns empty prefix/suffix and
-the `"DEFAULT"` convention, so names are only sanitised. When on, the user-selected
-convention (`GODOT`/`UNITY`/`UNREAL`) plus prefix/suffix are applied.
-
-### Unreal Prefix Preservation
-
-**Known Prefixes** (preserved during conversion):
-
-```python
-UNREAL_KNOWN_PREFIXES = {
-    'SM',   # Static Mesh
-    'SK',   # Skeletal Mesh
-    'BP',   # Blueprint
-    'M',    # Material
-    'T',    # Texture
-    'MT',   # Material Template
-    'MI',   # Material Instance
-    'A',    # Animation
-    'S',    # Sound
-    'E',    # Effect/Particle System
-    'W',    # Widget
-    'P',    # Physics Asset
-}
-```
-
-**Example:**
-
-``` text
-Input: "SM_my_cool_mesh"
-Output: "SM_MyCoolMesh"  (prefix preserved)
-```
-
-### Regex Pattern Explanations
-
-**Godot snake_case Splitter:**
-
-```python
-# Pattern: [A-Z]*[a-z]+|[A-Z]+(?=[A-Z][a-z]|\b)|[A-Z]|[0-9]+
-# Matches: camelCase words, acronyms, single letters, numbers
-# Example: "FBXLoaderV2" → ["FBX", "Loader", "V", "2"]
-```
-
-**Unreal Dot Preservation:**
-
-```python
-# Pattern: \.(?![0-9])
-# Negative lookahead (?![0-9]) ensures we don't match dots before digits
-# Preserves: "object.2" → "Object2" (dot removed but digit kept)
-# Converts: "object.name" → "ObjectName" (dot removed, words preserved)
-```
-
----
-
-## Testing Recommendations
-
-### Manual Test Scenarios
-
-#### Small Mesh Tests (< 100K polygons)
-
-- ✓ Basic export (all formats)
-- ✓ Modifier application (None/Visible/Render)
-- ✓ LOD generation (2-4 levels)
-- ✓ Naming conventions (all 4 types)
-- ✓ Export indicators
-
-#### Large Mesh Tests (500K - 1M polygons)
-
-- ✓ Memory optimisation triggers
-- ✓ Modifier application performance
-- ✓ LOD generation memory usage
-- ✓ Console logging accuracy
-- ✓ No crashes during export
-
-#### Very Large Mesh Tests (1M+ polygons)
-
-- ✓ Aggressive GC triggers
-- ✓ Adaptive interval adjustment
-- ✓ Memory warnings appear
-- ✓ Export completes successfully
-- ✓ No OOM errors
-
-#### Edge Cases
-
-- ✓ Empty collections
-- ✓ Collection instances (should skip with warning)
-- ✓ Curves and metaballs (auto-conversion)
-- ✓ Objects with no geometry
-- ✓ Invalid export paths
-- ✓ Addon reload (logger handlers)
-
-### Performance Benchmarks
-
-**Target Performance** (2M polygon mesh):
-
-- Export with no modifiers: < 5 seconds
-- Export with 5 visible modifiers: < 30 seconds
-- LOD generation (4 levels): < 2 minutes
-- Memory usage: < 4GB peak
-
-### Compatibility Testing
-
-**Blender Versions:**
-
-- ✓ Blender 4.2 LTS
-- ✓ Blender 4.5+ (no deprecated API)
-- ✓ CLI mode (context validation)
-- ✓ Background mode (no UI dependencies)
-
----
-
-## API Compatibility Notes
-
-### Blender 4.1+ Changes
-
-**Deprecated**: `bpy.ops.object.shade_auto_smooth()`
-
-**Replacement**: Direct polygon smooth flags
-
-```python
-# Old (deprecated):
-bpy.ops.object.shade_auto_smooth(angle=0.523599)
-
-# New (Blender 4.1+):
-for poly in mesh_obj.data.polygons:
-    poly.use_smooth = True
-```
-
-### to_mesh() Best Practices
-
-**Always use full parameter signature:**
-
-```python
-mesh = obj_eval.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
-```
-
-**Why:**
-
-- `preserve_all_data_layers=True`: Keeps custom attributes from geometry nodes
-- `depsgraph=depsgraph`: Ensures correct evaluation context
-
-**Important**: Always pair with `to_mesh_clear()` in try/finally
-
----
-
-## Future Improvements
-
-### Potential Enhancements
-
-1. **Unit Tests**: Add pytest suite for core functions
-2. **Performance Profiling**: Memory and time profiling for large meshes
-3. **Async Export**: Background export with progress callback
-4. **Batch Export Queue**: Queue multiple export jobs
-5. **Custom LOD Strategies**: User-defined decimation algorithms
-6. **Material Optimisation**: Texture packing and material merging
-7. **Export Presets**: Save/load export configurations
-8. **Undo Support**: Proper undo integration for non-destructive workflows
-
-### Known Limitations
-
-1. Collection instances not supported (requires recursive processing)
-2. GLB/GLTF scale parameter ignored (format limitation)
-3. Maximum 4 LOD levels (UI design constraint)
-4. Texture resizing limited to power-of-2 sizes
-
----
-
-## Contributing Guidelines
-
-### Code Standards
-
-1. **British English**: Use "colour", "optimise", "sanitise", etc.
-2. **Type Hints**: Add to all new public functions
-3. **Docstrings**: Google-style with Args, Returns, Examples
-4. **Constants**: Extract magic numbers with rationale comments
-5. **Error Handling**: Use custom exception types
-6. **Resource Safety**: Use context managers for temp resources
-7. **Performance**: Consider memory impact for large meshes
-
-### Before Submitting
-
-- ✓ Test with large meshes (1M+ polygons)
-- ✓ Verify no memory leaks (check console logs)
-- ✓ Update line numbers in CLAUDE.md if needed
-- ✓ Add docstrings to new functions
-- ✓ Follow existing code patterns
-
----
-
-## References
-
-- **Blender Python API**: <https://docs.blender.org/api/current/>
-- **Property Groups**: <https://docs.blender.org/api/current/bpy.types.PropertyGroup.html>
-- **Operators**: <https://docs.blender.org/api/current/bpy.types.Operator.html>
-- **BMesh Module**: <https://docs.blender.org/api/current/bmesh.html>
-- **Blender Extensions**: <https://extensions.blender.org/>
-
----
-
-**Document Version**: 1.0
-**Last Updated**: 2025-11-08
-**Addon Version**: 1.4.0
+## Known limitations
+
+- Per-file LOD exports do not include attachment empties or collisions.
+- The LOD group mode decimates every level from the full mesh, and does not resize
+  textures per LOD.
+- Custom collision naming has no index, so two collisions on one object get the same name
+  and the second is exported with a numeric suffix.
+- At most four LOD levels.
+- Export indicators are stored on objects and therefore saved in the `.blend` file.

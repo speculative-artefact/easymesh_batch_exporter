@@ -1,7 +1,7 @@
 # EasyMesh Batch Exporter for Blender
 
 ![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)
-![Version: 1.4.0](https://img.shields.io/badge/Version-1.4.0-green.svg)
+![Version: 1.7.0](https://img.shields.io/badge/Version-1.7.0-green.svg)
 ![Blender: 4.2+](https://img.shields.io/badge/Blender-4.2+-orange.svg)
 ![Large Mesh Support](https://img.shields.io/badge/Large%20Mesh-2M%2B%20Polygons-red.svg)
 
@@ -14,7 +14,7 @@ A streamlined Blender add-on designed for game development workflows. Batch expo
 ### 🚀 **Performance**
 
 * **Large Mesh Support:** Handles meshes with 2+ million polygons
-* **Fast FBX Export:** Axis conversion and scale are applied to the mesh in one pass rather than by the exporter's slow per-vertex loop
+* **Fast FBX Export:** Axis conversion and scale are applied to the whole exported hierarchy in one pass, without rewriting custom normals
 * **Fast Triangulation:** An optional method that leaves triangulation to the format exporter for much quicker dense-mesh exports
 
 ### 🎛️ **Advanced Modifier Control**
@@ -29,8 +29,16 @@ A streamlined Blender add-on designed for game development workflows. Batch expo
 
 * **Multi-Object Support:** Export meshes, curves, and metaballs simultaneously
 * **Automatic Conversion:** Curves and metaballs are converted to meshes during export
-* **Error Handling:** Robust error recovery with detailed failure reporting
+* **Error Handling:** One failed object does not stop the batch; each failure is reported with its reason, and files that would overwrite each other are caught before anything is written
+* **Selection Preserved:** Your selection and active object are restored after every export
 * **Multiple Formats:** FBX, OBJ, glTF (binary/JSON), USD, and STL support
+
+### 🎚️ **Presets**
+
+* **Built-in Presets:** Godot, Unity and Unreal presets set the format, units, axes, naming and collision convention for each engine in one click
+* **Your Own Presets:** Save the current settings under a name, then rename, update or delete them later
+* **Modified Indicator:** The panel shows when the current settings differ from the selected preset
+* **Kept Across Updates:** Presets are stored in the extension's user folder, so updating the add-on does not overwrite them
 
 ### 🎮 **Game Engine Integration**
 
@@ -68,7 +76,7 @@ A streamlined Blender add-on designed for game development workflows. Batch expo
 ### 📊 **LOD Generation & Hierarchy Export**
 
 * **Automatic LODs:** Generate up to 4 levels of detail using Decimate modifier
-* **Progressive Building:** Each LOD built from previous (making processing faster and uses less memory)
+* **Progressive Building:** For per-file LOD exports, each LOD is built from the previous one, which is faster and uses less memory
 * **Symmetry Preservation:** Maintain model symmetry during decimation
 * **Quality Control:** Individual ratio settings for each LOD level
 * **Hierarchy Export Mode:** Export LODs as structured FBX hierarchies for game engines:
@@ -121,6 +129,12 @@ You can also find the add-on directly on [Blender Extensions](https://extensions
    **Basic Settings**
 
    * **Export Path:** Choose the directory where files will be saved
+   * **Presets:** Pick Godot, Unity, Unreal or one of your own presets to load a complete set of settings, including the format
+     * **Save As:** Store the current settings as a new preset
+     * **Save:** Update the selected preset with the current settings
+     * **Rename / Delete:** Available for your own presets
+     * **Reset:** Restore a built-in preset to its factory settings
+     * A "Modified" warning appears while the settings differ from the selected preset
    * **Format:** Select output format (FBX, OBJ, glTF, USD, STL)
    * **glTF Batch Export:** (glTF only) Combine all selected meshes into a single file
      * **Enabled by default** - Perfect for Godot imports
@@ -164,7 +178,7 @@ You can also find the add-on directly on [Blender Extensions](https://extensions
 4. **Export:** Click the "Export Objects" button (text changes based on selection type)
 5. **Monitor Progress:**
    * Real-time progress in Blender's status bar
-   * Status messages reported in Blender's info area
+   * Status messages reported in Blender's info area, including the reason for any object that could not be exported
 
 ## Performance & Large Mesh Handling
 
