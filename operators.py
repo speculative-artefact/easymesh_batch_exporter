@@ -695,11 +695,17 @@ def exact_export_names(objects):
     displaced = []  # (user's datablock, its real name)
     recorded = []  # (object, wanted name)
 
+    objects = [obj for obj in dict.fromkeys(objects) if obj is not None]
+    # Datablocks being exported keep the names they have been given: when two
+    # of them want the same name (two collisions under a convention with no
+    # index), the second gets Blender's usual numeric suffix instead.
+    exporting = objects + [obj.data for obj in objects if obj.data]
+
     def claim(datablock, collection, name):
         if datablock.name == name:
             return
         holder = collection.get((name, None))
-        if holder is not None:
+        if holder is not None and holder not in exporting:
             try:
                 holder.name = f"{name}{DISPLACED_NAME_SUFFIX}"
             except (AttributeError, RuntimeError):
@@ -710,8 +716,8 @@ def exact_export_names(objects):
         renamed.append((datablock, name_before))
 
     try:
-        for obj in dict.fromkeys(objects):
-            if obj is None or EXPORT_NAME_PROP not in obj:
+        for obj in objects:
+            if EXPORT_NAME_PROP not in obj:
                 continue
             name = obj[EXPORT_NAME_PROP]
             # Keep the bookkeeping property out of the exported file.
@@ -1439,7 +1445,28 @@ def _read_corner_normals(mesh):
     return normals.reshape(-1, 3)
 
 
-def transform_mesh_data(mesh, matrix, custom_normals=None):
+def _keeps_custom_normals(mat3):
+    """Return whether ``Mesh.transform`` by this 3x3 matrix carries custom
+    normals along by itself.
+
+    That holds for a rotation with a uniform positive scale: Blender stores
+    custom normals relative to the surface (or rotates the free ones), so
+    they follow the mesh. Mirroring, non-uniform scale and shear do not.
+    """
+    if mat3.determinant() <= 0.0:
+        return False
+    gram = mat3.transposed() @ mat3
+    scale_sq = (gram[0][0] + gram[1][1] + gram[2][2]) / 3.0
+    if scale_sq <= 0.0:
+        return False
+    return all(
+        abs(gram[i][j] - (scale_sq if i == j else 0.0)) <= 1e-5 * scale_sq
+        for i in range(3)
+        for j in range(3)
+    )
+
+
+def transform_mesh_data(mesh, matrix):
     """Transform a mesh's vertices, shape keys and custom normals by ``matrix``.
 
     ``Mesh.transform`` leaves the face winding alone, so a mirroring matrix
@@ -1449,27 +1476,23 @@ def transform_mesh_data(mesh, matrix, custom_normals=None):
     ``Mesh.flip_normals`` does not handle custom normals, and non-uniform
     scale distorts them, so custom normals are read before the transform,
     transformed by the inverse transpose and written back to the same
-    corners afterwards.
+    corners afterwards. Writing them is the slow part on a dense mesh (far
+    slower than the transform itself), so it is skipped for a rotation with
+    uniform scale, where Blender keeps them in step on its own.
 
     Args:
         mesh (bpy.types.Mesh): The mesh to transform.
         matrix (mathutils.Matrix): 4x4 transform matrix.
-        custom_normals (numpy.ndarray): Optional (n, 3) corner normals to
-            write after the transform instead of transforming the current
-            ones, in the corner order the mesh has after the transform. Used
-            to restore saved normals exactly when undoing a transform.
     """
     mat3 = matrix.to_3x3()
     flip = mat3.determinant() < 0.0
 
-    if custom_normals is not None:
+    if _keeps_custom_normals(mat3):
         mesh.transform(matrix, shape_keys=True)
-        if flip:
-            mesh.flip_normals()
-        mesh.normals_split_custom_set(custom_normals)
         mesh.update()
         return
 
+    custom_normals = None
     if mesh.has_custom_normals and len(mesh.loops) > 0:
         custom_normals = _read_corner_normals(mesh)
         normal_matrix = np.array(mat3.inverted_safe().transposed(), dtype=np.float32)
@@ -1637,9 +1660,8 @@ def baked_fbx_export_space(objects, axis_forward, axis_up, export_scale):
         .values()
     )
 
-    # (mesh, original custom normals or None) for each mesh baked so far.
-    # Restoring the saved normals, rather than transforming the baked ones
-    # back, stops repeated exports (one per LOD) drifting them.
+    # The matrix is a rotation with a uniform scale, so custom normals follow
+    # the mesh there and back without being rewritten.
     baked_meshes = []
     try:
         for obj, parent_inverse, basis in saved:
@@ -1647,17 +1669,12 @@ def baked_fbx_export_space(objects, axis_forward, axis_up, export_scale):
             obj.matrix_parent_inverse = Matrix.Identity(4)
             obj.matrix_basis = m_bake @ local @ m_bake_inv
         for mesh in meshes:
-            original_normals = (
-                _read_corner_normals(mesh)
-                if mesh.has_custom_normals and len(mesh.loops) > 0
-                else None
-            )
             transform_mesh_data(mesh, m_bake)
-            baked_meshes.append((mesh, original_normals))
+            baked_meshes.append(mesh)
         yield
     finally:
-        for mesh, original_normals in baked_meshes:
-            transform_mesh_data(mesh, m_bake_inv, custom_normals=original_normals)
+        for mesh in baked_meshes:
+            transform_mesh_data(mesh, m_bake_inv)
         for obj, parent_inverse, basis in saved:
             obj.matrix_parent_inverse = parent_inverse
             obj.matrix_basis = basis
@@ -3466,23 +3483,29 @@ class MESH_OT_batch_export(Operator):
 
             # Export FBX with hierarchy, with every node carrying its exact name
             try:
-                with exact_export_names(export_objects):
+                with exact_export_names(export_objects), baked_fbx_export_space(
+                    export_objects,
+                    scene_props.mesh_export_coord_forward,
+                    scene_props.mesh_export_coord_up,
+                    item.export_scale,
+                ):
                     bpy.ops.export_scene.fbx(
                         filepath=export_path,
                         use_selection=True,
-                        # Match the per-object FBX export: bake scaling into the
-                        # geometry (UnitScaleFactor=1.0) so Unreal imports at the
-                        # correct scale (issue #9). export_scale already carries the
-                        # units conversion from setup_export_object; divide by
-                        # METERS_TO_CENTIMETERS to cancel the exporter's forced x100.
-                        global_scale=item.export_scale / METERS_TO_CENTIMETERS,
-                        apply_unit_scale=False,
-                        apply_scale_options="FBX_SCALE_NONE",
+                        # Same neutral settings as the per-object FBX export
+                        # (see export_object): the axis conversion and export
+                        # scale are already baked into the whole hierarchy by
+                        # baked_fbx_export_space, which avoids the exporter's
+                        # slow per-vertex bake on every LOD. global_scale=1/100
+                        # cancels the exporter's forced x100 and keeps
+                        # UnitScaleFactor=1.0 in the header (issue #9).
+                        global_scale=1.0 / METERS_TO_CENTIMETERS,
                         axis_forward=fbx_forward,
                         axis_up=fbx_up,
-                        # Bake axis conversion into geometry so it survives re-import
-                        # (Blender T95408) - matches the per-object FBX export above.
-                        bake_space_transform=True,
+                        use_space_transform=False,
+                        bake_space_transform=False,
+                        apply_unit_scale=False,
+                        apply_scale_options="FBX_SCALE_NONE",
                         object_types=fbx_object_types,
                         use_mesh_modifiers=False,  # Already applied
                         # "Fast" method skips the separate triangulate pass, so let the
