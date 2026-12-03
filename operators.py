@@ -3737,6 +3737,13 @@ def read_preset_settings(preset_name: str) -> dict:
     # Handle both the current format (with metadata) and the old one, in
     # which the entire file is settings
     saved_settings = data.get("settings", data) if isinstance(data, dict) else {}
+    if not isinstance(saved_settings, dict):
+        # A hand-edited or damaged file, e.g. "settings": null. Callers
+        # (including the panel's draw) only expect ResourceError.
+        raise ResourceError(
+            f"Invalid preset file format: 'settings' in '{preset_name}' "
+            f"is not a group of settings"
+        )
 
     settings_data = {}
     if builtin_presets.is_builtin_preset(preset_name):
