@@ -725,11 +725,15 @@ def copy_collision_for_export(
     collision_copy.name = new_name
     context.collection.objects.link(collision_copy)
 
+    # matrix_world already includes the effect of constraints and animation,
+    # so drop them from the copy or the exporter would apply them twice.
+    collision_copy.constraints.clear()
+    collision_copy.animation_data_clear()
+
     # Parent to the render object and preserve the offset from its source.
     attach_export_child(
         collision_copy, parent_obj, source_obj, collision_obj.matrix_world.copy()
     )
-
 
     return collision_copy
 
