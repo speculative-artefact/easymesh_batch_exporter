@@ -2647,29 +2647,40 @@ def get_exportable_objects(context, scene_props):
     """Return the selected objects that get a file of their own.
 
     Collision children of a render mesh are left out: they are written
-    into their parent's file, not exported separately.
+    into their parent's file, not exported separately. The list is only
+    empty when no mesh, curve or metaball is selected.
 
     Returns:
-        tuple: (objects, selected_count), where selected_count is how many
-            exportable objects were selected before collisions were removed.
+        list: The objects to export, in selection order.
     """
     selected = [
         obj for obj in context.selected_objects if obj.type in EXPORTABLE_TYPES
     ]
     if not scene_props.mesh_export_include_collisions:
-        return selected, len(selected)
+        return selected
 
-    # A child is only left out when its parent is being exported too:
-    # otherwise there is no file for it to ride along in.
-    objects = []
-    for obj in selected:
-        parent = obj.parent
-        if parent is not None and parent in selected and any(
-            child == obj for child, _ in get_collision_meshes(parent, scene_props)
-        ):
-            continue
-        objects.append(obj)
-    return objects, len(selected)
+    selected_set = set(selected)
+    collision_children = {}  # Parent -> its collision children
+    kept = {}  # Object -> whether it gets a file of its own
+
+    def is_kept(obj):
+        if obj not in kept:
+            # A child is only left out when its parent gets a file: otherwise
+            # there is nothing for it to ride along in. A parent that is
+            # itself left out therefore keeps its own children in the list.
+            parent = obj.parent
+            rides_along = False
+            if parent in selected_set and is_kept(parent):
+                if parent not in collision_children:
+                    collision_children[parent] = {
+                        child
+                        for child, _ in get_collision_meshes(parent, scene_props)
+                    }
+                rides_along = obj in collision_children[parent]
+            kept[obj] = not rides_along
+        return kept[obj]
+
+    return [obj for obj in selected if is_kept(obj)]
 
 
 def is_lod_hierarchy_export(scene_props) -> bool:
@@ -2855,14 +2866,9 @@ def run_preflight_check(context, scene_props) -> PreflightResult:
     result = PreflightResult()
 
     # --- What will be exported ---
-    result.objects, selected_count = get_exportable_objects(context, scene_props)
-    if not selected_count:
+    result.objects = get_exportable_objects(context, scene_props)
+    if not result.objects:
         result.errors.append("No mesh, curve, or metaball objects selected.")
-    elif not result.objects:
-        result.errors.append(
-            "Only collision meshes were selected. Select their parent "
-            "render mesh (or disable 'Include Collision Meshes')."
-        )
 
     skipped = [
         obj.name
@@ -2917,38 +2923,30 @@ def run_preflight_check(context, scene_props) -> PreflightResult:
         and not is_lod_hierarchy_export(scene_props)
     )
 
-    # Selected collision children get no file of their own. They are only
-    # exported at all when their parent is, in a mode that attaches children.
-    if objects:
-        children_attached = keeps_hierarchy and not per_file_lods
-        dropped = [
-            obj
-            for obj in context.selected_objects
-            if obj.type in EXPORTABLE_TYPES and obj not in objects
-        ]
-        carried = [
-            obj.name
-            for obj in dropped
-            if children_attached and obj.parent in objects
-        ]
-        lost = [obj.name for obj in dropped if obj.name not in carried]
-        if carried:
-            result.notes.append(
-                f"{len(carried)} selected collision mesh(es) will be exported "
-                "inside their parent's file."
-            )
-        if lost:
-            if not keeps_hierarchy:
-                reason = "this format does not include collision meshes"
-            elif per_file_lods:
-                reason = "per-file LOD exports leave collision meshes out"
-            else:
-                reason = "their parent is not being exported"
-            result.warnings.append(
-                f"{len(lost)} selected collision mesh(es) will not be exported "
-                f"({_name_list(lost)}): {reason}."
-            )
+    # Selected collision children get no file of their own: their parent is
+    # always in the list, but only some modes attach children to it.
+    kept = set(objects)
+    dropped = [
+        obj.name
+        for obj in context.selected_objects
+        if obj.type in EXPORTABLE_TYPES and obj not in kept
+    ]
+    if dropped and keeps_hierarchy and not per_file_lods:
+        result.notes.append(
+            f"{len(dropped)} selected collision mesh(es) will be exported "
+            "inside their parent's file."
+        )
+    elif dropped:
+        if not keeps_hierarchy:
+            reason = "this format does not include collision meshes"
+        else:
+            reason = "per-file LOD exports leave collision meshes out"
+        result.warnings.append(
+            f"{len(dropped)} selected collision mesh(es) will not be exported "
+            f"({_name_list(dropped)}): {reason}."
+        )
 
+    left_out_by_format = []
     left_out_of_lods = []
     for obj in objects:
         if obj.type == "MESH" and len(obj.data.polygons) == 0 and not obj.modifiers:
@@ -2966,7 +2964,9 @@ def run_preflight_check(context, scene_props) -> PreflightResult:
                 f"and will be left out ({detail})."
             )
 
-        if per_file_lods and keeps_hierarchy and (
+        # Children are only attached by a format that keeps the hierarchy,
+        # and not when each LOD goes into a file of its own.
+        if (not keeps_hierarchy or per_file_lods) and (
             get_attachment_empties(obj, scene_props)
             or get_collision_meshes(obj, scene_props)
             or (
@@ -2974,8 +2974,17 @@ def run_preflight_check(context, scene_props) -> PreflightResult:
                 and any(child.type in EXPORTABLE_TYPES for child in obj.children)
             )
         ):
-            left_out_of_lods.append(obj.name)
+            if keeps_hierarchy:
+                left_out_of_lods.append(obj.name)
+            else:
+                left_out_by_format.append(obj.name)
 
+    if left_out_by_format:
+        result.warnings.append(
+            "Attachment points, slots and collision meshes are not included in "
+            f"{scene_props.mesh_export_format} exports "
+            f"({_name_list(left_out_by_format)}). Use FBX or glTF to include them."
+        )
     if left_out_of_lods:
         result.warnings.append(
             "Attachment points, slots and collision meshes are not included in "
@@ -3622,7 +3631,7 @@ class MESH_OT_batch_export(Operator):
 
         # The same list and test as execute, so the dialog only appears for
         # an export that really is combined
-        objects_to_export, _ = get_exportable_objects(context, scene_props)
+        objects_to_export = get_exportable_objects(context, scene_props)
 
         if is_combined_gltf_export(scene_props, objects_to_export):
             # Pre-fill batch name with detected default
@@ -3664,7 +3673,7 @@ class MESH_OT_batch_export(Operator):
         if self.batch_name.strip():
             layout.separator()
             preview_box = layout.box()
-            objects_to_export, _ = get_exportable_objects(context, scene_props)
+            objects_to_export = get_exportable_objects(context, scene_props)
             preview_name = batch_export_preview_filename(
                 objects_to_export, scene_props, self.batch_name
             )
@@ -3682,17 +3691,10 @@ class MESH_OT_batch_export(Operator):
             ValidationError: If validation fails
         """
         scene_props = context.scene.mesh_exporter
-        objects_to_export, selected_count = get_exportable_objects(
-            context, scene_props
-        )
+        objects_to_export = get_exportable_objects(context, scene_props)
 
-        if not selected_count:
-            raise ValidationError("No mesh, curve, or metaball objects selected.")
         if not objects_to_export:
-            raise ValidationError(
-                "Only collision meshes were selected. Select their parent "
-                "render mesh (or disable 'Include Collision Meshes')."
-            )
+            raise ValidationError("No mesh, curve, or metaball objects selected.")
 
         hierarchy_mode = is_lod_hierarchy_export(scene_props)
 
@@ -4323,16 +4325,17 @@ class MESH_OT_export_preflight(Operator):
     def execute(self, context):
         """Report the outcome in the status bar (used when run without a popup)."""
         result = run_preflight_check(context, context.scene.mesh_exporter)
-        for message in result.errors:
-            self.report({"ERROR"}, message)
-        for message in result.warnings:
+        # Problems are reported as warnings, as the export does: an ERROR
+        # report would raise an exception in a script calling the operator.
+        for message in result.errors + result.warnings:
             self.report({"WARNING"}, message)
-        if not result.errors:
-            self.report(
-                {"INFO"},
-                f"Ready to export {len(result.files)} file(s), "
-                f"{len(result.warnings)} warning(s)",
-            )
+        if result.errors:
+            return {"CANCELLED"}
+        self.report(
+            {"INFO"},
+            f"Ready to export {len(result.files)} file(s), "
+            f"{len(result.warnings)} warning(s)",
+        )
         return {"FINISHED"}
 
     def _draw_messages(self, layout, title, messages, icon, alert=False):

@@ -1,7 +1,7 @@
 # EasyMesh Batch Exporter for Blender
 
 ![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)
-![Version: 1.7.0](https://img.shields.io/badge/Version-1.7.0-green.svg)
+![Version: 1.8.0](https://img.shields.io/badge/Version-1.8.0-green.svg)
 ![Blender: 4.2+](https://img.shields.io/badge/Blender-4.2+-orange.svg)
 ![Large Mesh Support](https://img.shields.io/badge/Large%20Mesh-2M%2B%20Polygons-red.svg)
 
@@ -179,7 +179,7 @@ You can also find the add-on directly on [Blender Extensions](https://extensions
 4. **Check (Optional):** Click "Check Export" to see what will happen before anything is written:
    * The files that will be created, and how many already exist and will be replaced
    * Problems that stop the export: nothing exportable selected, an unusable export path, or two objects that would write the same file
-   * Warnings: modifiers that cannot be applied (shape keys, or a missing target object), meshes with no faces, attachment points, slots or collisions that a per-file LOD export leaves out, and selected collision meshes that will not be exported
+   * Warnings: modifiers that cannot be applied (shape keys, or a missing target object), meshes with no faces, attachment points, slots or collisions that the format (OBJ, USD, STL) or a per-file LOD export leaves out, and selected collision meshes that will not be exported
 5. **Export:** Click the "Export Objects" button (text changes based on selection type)
 6. **Monitor Progress:**
    * Real-time progress in Blender's status bar
