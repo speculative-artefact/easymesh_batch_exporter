@@ -16,6 +16,7 @@ This file is kept out of the published package (see `paths_exclude_pattern` in
 - [Transforms and the FBX export space](#transforms-and-the-fbx-export-space)
 - [Children: attachment empties, slots and collisions](#children-attachment-empties-slots-and-collisions)
 - [LODs and textures](#lods-and-textures)
+- [Pre-flight check](#pre-flight-check)
 - [Errors and reporting](#errors-and-reporting)
 - [Presets](#presets)
 - [Export indicators](#export-indicators)
@@ -63,8 +64,9 @@ the file is written. The shared pieces are:
 
 `MESH_OT_batch_export.execute` does the following:
 
-1. `_validate_export_setup`: checks the path and selection, and drops recognised collision
-   children from the list so they are never exported on their own.
+1. `_validate_export_setup`: checks the path and selection. Recognised collision children
+   are dropped from the list (`get_exportable_objects`) so they are never exported on
+   their own.
 2. `_check_filename_clashes`: cancels before writing anything if two objects would
    produce the same file name (compared case-insensitively).
 3. Records the selection and active object.
@@ -177,6 +179,25 @@ and later, keeping aspect ratio, never upscaling, keeping PNG for alpha and HDR 
 for high dynamic range, and optionally holding normal maps at a higher resolution.
 Material references are pointed at the resized images for the export and restored
 afterwards (`restore_material_references`).
+
+---
+
+## Pre-flight check
+
+`run_preflight_check` works out what an export would write and what would go wrong, and
+returns a `PreflightResult` (objects, file names, errors, warnings, notes). It changes
+nothing: no folder is created and no object is touched. `MESH_OT_export_preflight` shows
+the result in a popup.
+
+The check and the export share their helpers, so they cannot disagree about the basics:
+`get_exportable_objects`, `is_lod_hierarchy_export`, `is_combined_gltf_export`,
+`find_filename_clashes` and `resolve_export_base_name`. `planned_export_files` must be
+kept in step with the file names each export mode writes.
+
+`find_unappliable_modifiers` predicts, without applying anything, the modifiers the
+export will have to leave out. It covers the usual causes only (shape keys, and modifiers
+Blender disables for want of a target, listed in `MODIFIER_REQUIRED_TARGETS`), so a clean
+check does not guarantee every modifier applies.
 
 ---
 

@@ -245,6 +245,9 @@ class MESH_PT_exporter_panel(Panel):
         # Pass the generated text to the "text" parameter
         row.operator("mesh.batch_export", text=button_text, icon="EXPORT")
 
+        # Lists the files and any problems first, without exporting
+        layout.operator("mesh.export_preflight", icon="CHECKMARK")
+
 
 # Naming Convention Panel
 class MESH_PT_exporter_panel_naming(Panel):

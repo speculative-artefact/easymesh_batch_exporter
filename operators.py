@@ -13,6 +13,7 @@ import contextlib
 import re
 import math
 import json
+import textwrap
 
 import numpy as np
 from datetime import datetime
@@ -2608,6 +2609,334 @@ def select_only(context, objects, active):
     context.view_layer.objects.active = active
 
 
+# --- Pre-flight check ---
+
+EXPORTABLE_TYPES = ("MESH", "CURVE", "META")
+HIERARCHY_FORMATS = ("FBX", "GLTF")  # Formats that keep parent/child nodes
+
+# Modifiers that Blender disables, and refuses to apply, until the named
+# property points at something.
+MODIFIER_REQUIRED_TARGETS = {
+    "ARMATURE": "object",
+    "CURVE": "object",
+    "DATA_TRANSFER": "object",
+    "LATTICE": "object",
+    "SHRINKWRAP": "target",
+}
+
+
+UNSAVED_RELATIVE_PATH_MESSAGE = (
+    "The export path is relative to the .blend file, which has not been "
+    "saved yet. Save the file or choose an absolute path."
+)
+
+
+def get_exportable_objects(context, scene_props):
+    """Return the selected objects that get a file of their own.
+
+    Collision children of a render mesh are left out: they are written
+    into their parent's file, not exported separately.
+
+    Returns:
+        tuple: (objects, selected_count), where selected_count is how many
+            exportable objects were selected before collisions were removed.
+    """
+    selected = [
+        obj for obj in context.selected_objects if obj.type in EXPORTABLE_TYPES
+    ]
+    if not scene_props.mesh_export_include_collisions:
+        return selected, len(selected)
+
+    objects = []
+    for obj in selected:
+        parent = obj.parent
+        if parent is not None and any(
+            child == obj for child, _ in get_collision_meshes(parent, scene_props)
+        ):
+            continue
+        objects.append(obj)
+    return objects, len(selected)
+
+
+def is_lod_hierarchy_export(scene_props) -> bool:
+    """Whether the settings ask for one FBX LOD group per object."""
+    return bool(
+        scene_props.mesh_export_lod
+        and scene_props.mesh_export_lod_hierarchy
+        and scene_props.mesh_export_format == "FBX"
+    )
+
+
+def is_combined_gltf_export(scene_props, objects) -> bool:
+    """Whether the objects will be written into one combined glTF file."""
+    return (
+        scene_props.mesh_export_format == "GLTF"
+        and scene_props.mesh_export_gltf_batch_mode == "COMBINE"
+        and len(objects) > 1
+        and not is_lod_hierarchy_export(scene_props)
+    )
+
+
+def export_file_extension(scene_props) -> str:
+    """Return the extension, with its dot, of the files an export writes."""
+    fmt = scene_props.mesh_export_format
+    if fmt == "GLTF":
+        return ".glb" if scene_props.mesh_export_gltf_type == "GLB" else ".gltf"
+    return f".{fmt.lower()}"
+
+
+def find_filename_clashes(objects, scene_props):
+    """Find objects that would write the same file as one another.
+
+    Naming conventions can map different object names to one filename
+    ("My Mesh" and "my_mesh" under the Godot convention), and the second
+    export would silently overwrite the first. Names are compared without
+    case, as Windows and macOS filesystems ignore it.
+
+    Returns:
+        list: (base_name, [object names]) for each filename wanted by more
+            than one object.
+    """
+    names_by_file = {}
+    for obj in objects:
+        base_name = resolve_export_base_name(obj.name, scene_props)
+        names_by_file.setdefault(base_name.casefold(), (base_name, []))[1].append(
+            obj.name
+        )
+    return [
+        (base_name, names)
+        for base_name, names in names_by_file.values()
+        if len(names) > 1
+    ]
+
+
+def planned_export_files(objects, scene_props) -> List[str]:
+    """Return the names of the model files an export of ``objects`` writes.
+
+    Resized textures and glTF side files are not listed.
+    """
+    if not objects:
+        return []
+    if is_combined_gltf_export(scene_props, objects):
+        return [batch_export_preview_filename(objects, scene_props, "")]
+
+    extension = export_file_extension(scene_props)
+    files = []
+    for obj in objects:
+        base_name = resolve_export_base_name(obj.name, scene_props)
+        if is_lod_hierarchy_export(scene_props):
+            files.append(f"{base_name}_LODGroup.fbx")
+        elif scene_props.mesh_export_lod:
+            files.extend(
+                f"{base_name}_LOD{level:02d}{extension}"
+                for level in range(scene_props.mesh_export_lod_count + 1)
+            )
+        else:
+            files.append(f"{base_name}{extension}")
+    return files
+
+
+def check_export_path(scene_props):
+    """Check the export folder without creating it.
+
+    Returns:
+        tuple: (absolute path or None, error message or None, whether the
+            folder still has to be created).
+    """
+    raw_path = scene_props.mesh_export_path.strip()
+    if not raw_path:
+        return None, "Export path cannot be empty.", False
+    if raw_path.startswith("//") and not bpy.data.is_saved:
+        return None, UNSAVED_RELATIVE_PATH_MESSAGE, False
+
+    path = bpy.path.abspath(raw_path)
+    if os.path.isdir(path):
+        if not os.access(path, os.W_OK):
+            return path, f"Export directory is not writable: {path}", False
+        return path, None, False
+    if os.path.exists(path):
+        return path, f"Export path is a file, not a folder: {path}", False
+
+    # The folder will be created on export: its nearest existing parent has
+    # to allow that.
+    parent = os.path.dirname(os.path.normpath(path))
+    while parent and not os.path.exists(parent):
+        next_parent = os.path.dirname(parent)
+        if next_parent == parent:
+            break
+        parent = next_parent
+    if not parent or not os.path.isdir(parent) or not os.access(parent, os.W_OK):
+        return path, f"Cannot create export directory: {path}", False
+    return path, None, True
+
+
+def find_unappliable_modifiers(obj, modifier_mode):
+    """Predict which modifiers of a mesh object the export cannot apply.
+
+    Covers the usual causes only: shape keys, which stop every modifier
+    being applied, and modifiers Blender has disabled for want of a target.
+
+    Returns:
+        list: (modifier name, reason) pairs.
+    """
+    if obj.type != "MESH" or modifier_mode == "NONE":
+        return []
+    visibility = "show_viewport" if modifier_mode == "VISIBLE" else "show_render"
+    modifiers = [mod for mod in obj.modifiers if getattr(mod, visibility)]
+    if not modifiers:
+        return []
+
+    if obj.data.shape_keys is not None:
+        return [(mod.name, "the mesh has shape keys") for mod in modifiers]
+
+    problems = []
+    for mod in modifiers:
+        target = MODIFIER_REQUIRED_TARGETS.get(mod.type)
+        if mod.type == "BOOLEAN" and mod.operand_type == "OBJECT":
+            target = "object"
+        if target and getattr(mod, target, None) is None:
+            problems.append((mod.name, f"it has no {target} set"))
+    return problems
+
+
+def _name_list(names, limit=3):
+    """Quote up to ``limit`` names for a message, counting the rest."""
+    quoted = ", ".join(f"'{name}'" for name in names[:limit])
+    if len(names) > limit:
+        quoted += f" and {len(names) - limit} more"
+    return quoted
+
+
+class PreflightResult:
+    """What an export would do, and what stands in its way.
+
+    Attributes:
+        objects: The objects that would get a file.
+        files: Names of the model files that would be written.
+        export_dir: Absolute export folder, or None if it cannot be resolved.
+        errors: Problems that stop the export.
+        warnings: Problems the export carries on past.
+        notes: Things worth knowing that are not problems.
+    """
+
+    def __init__(self):
+        self.objects = []
+        self.files = []
+        self.export_dir = None
+        self.errors = []
+        self.warnings = []
+        self.notes = []
+
+
+def run_preflight_check(context, scene_props) -> PreflightResult:
+    """Work out what an export would write and what would go wrong.
+
+    Changes nothing: no folder is created and no object is touched. The
+    export operator makes the same checks through the same helpers, so the
+    two cannot disagree.
+    """
+    result = PreflightResult()
+
+    # --- What will be exported ---
+    result.objects, selected_count = get_exportable_objects(context, scene_props)
+    if not selected_count:
+        result.errors.append("No mesh, curve, or metaball objects selected.")
+    elif not result.objects:
+        result.errors.append(
+            "Only collision meshes were selected. Select their parent "
+            "render mesh (or disable 'Include Collision Meshes')."
+        )
+    elif selected_count > len(result.objects):
+        result.notes.append(
+            f"{selected_count - len(result.objects)} selected collision "
+            "mesh(es) will be exported inside their parent's file."
+        )
+
+    skipped = [
+        obj.name
+        for obj in context.selected_objects
+        if obj.type not in EXPORTABLE_TYPES and obj.type != "EMPTY"
+    ]
+    if skipped:
+        result.notes.append(
+            f"Not exported (unsupported type): {_name_list(skipped)}."
+        )
+
+    # --- Where it goes ---
+    result.export_dir, path_error, will_create = check_export_path(scene_props)
+    if path_error:
+        result.errors.append(path_error)
+    elif will_create:
+        result.notes.append("The export folder does not exist yet and will be created.")
+
+    # --- Files ---
+    objects = result.objects
+    combined = is_combined_gltf_export(scene_props, objects)
+    result.files = planned_export_files(objects, scene_props)
+    if combined:
+        result.notes.append(
+            "All objects go into one file. Its name can be changed when exporting."
+        )
+    else:
+        for base_name, names in find_filename_clashes(objects, scene_props):
+            result.errors.append(
+                f"{_name_list(names)} would each export as '{base_name}' and "
+                "overwrite one another."
+            )
+
+    if result.export_dir and not path_error and os.path.isdir(result.export_dir):
+        existing = [
+            name
+            for name in result.files
+            if os.path.exists(os.path.join(result.export_dir, name))
+        ]
+        if existing:
+            result.notes.append(
+                f"{len(existing)} of {len(result.files)} file(s) already exist "
+                "and will be replaced."
+            )
+
+    # --- Per-object problems ---
+    modifier_mode = scene_props.mesh_export_apply_modifiers
+    keeps_hierarchy = scene_props.mesh_export_format in HIERARCHY_FORMATS
+    per_file_lods = (
+        scene_props.mesh_export_lod
+        and not combined
+        and not is_lod_hierarchy_export(scene_props)
+    )
+    left_out_of_lods = []
+    for obj in objects:
+        if obj.type == "MESH" and len(obj.data.polygons) == 0 and not obj.modifiers:
+            result.warnings.append(f"'{obj.name}' has no faces.")
+
+        problems = find_unappliable_modifiers(obj, modifier_mode)
+        if problems:
+            reasons = dict.fromkeys(reason for _, reason in problems)
+            if len(reasons) == 1:
+                detail = f"{_name_list([name for name, _ in problems])}: {problems[0][1]}"
+            else:
+                detail = "; ".join(f"'{name}': {reason}" for name, reason in problems[:3])
+            result.warnings.append(
+                f"'{obj.name}': {len(problems)} modifier(s) cannot be applied "
+                f"and will be left out ({detail})."
+            )
+
+        if per_file_lods and keeps_hierarchy and (
+            get_attachment_empties(obj, scene_props)
+            or get_collision_meshes(obj, scene_props)
+        ):
+            left_out_of_lods.append(obj.name)
+
+    if left_out_of_lods:
+        result.warnings.append(
+            "Attachment points and collision meshes are not included in "
+            f"per-file LOD exports ({_name_list(left_out_of_lods)}). Use "
+            "'Export as Hierarchy' or turn LODs off to include them."
+        )
+
+    return result
+
+
 # --- Preset System Helper Functions ---
 
 
@@ -3318,49 +3647,26 @@ class MESH_OT_batch_export(Operator):
             ValidationError: If validation fails
         """
         scene_props = context.scene.mesh_exporter
-        # Get selected objects for export
-        objects_to_export = [
-            obj
-            for obj in context.selected_objects
-            if obj.type in ["MESH", "CURVE", "META"]
-        ]
-
-        if not objects_to_export:
-            raise ValidationError("No mesh, curve, or metaball objects selected.")
-
-        # Exclude collision children from the standalone export list - they are
-        # exported alongside their parent render mesh, not as their own files.
-        if scene_props.mesh_export_include_collisions:
-            filtered = []
-            for obj in objects_to_export:
-                parent = obj.parent
-                if parent is not None:
-                    collision_children = {
-                        child
-                        for child, _ in get_collision_meshes(parent, scene_props)
-                    }
-                    if obj in collision_children:
-                        continue
-                filtered.append(obj)
-
-            objects_to_export = filtered
-
-            if not objects_to_export:
-                raise ValidationError(
-                    "Only collision meshes were selected. Select their parent "
-                    "render mesh (or disable 'Include Collision Meshes')."
-                )
-
-        # Check if we're in LOD hierarchy mode
-        hierarchy_mode = (
-            scene_props.mesh_export_lod
-            and scene_props.mesh_export_lod_hierarchy
-            and scene_props.mesh_export_format == "FBX"
+        objects_to_export, selected_count = get_exportable_objects(
+            context, scene_props
         )
 
+        if not selected_count:
+            raise ValidationError("No mesh, curve, or metaball objects selected.")
+        if not objects_to_export:
+            raise ValidationError(
+                "Only collision meshes were selected. Select their parent "
+                "render mesh (or disable 'Include Collision Meshes')."
+            )
+
+        hierarchy_mode = is_lod_hierarchy_export(scene_props)
+
         # Validate export path
-        if not scene_props.mesh_export_path.strip():
+        raw_path = scene_props.mesh_export_path.strip()
+        if not raw_path:
             raise ValidationError("Export path cannot be empty.")
+        if raw_path.startswith("//") and not bpy.data.is_saved:
+            raise ValidationError(UNSAVED_RELATIVE_PATH_MESSAGE)
 
         export_base_path = bpy.path.abspath(scene_props.mesh_export_path)
 
@@ -3748,26 +4054,10 @@ class MESH_OT_batch_export(Operator):
     def _check_filename_clashes(self, objects_to_export, scene_props):
         """Refuse an export in which two objects would write the same file.
 
-        Naming conventions can map different object names to one filename
-        ("My Mesh" and "my_mesh" under the Godot convention), and the second
-        export would silently overwrite the first.
-
         Raises:
             ValidationError: If two objects resolve to the same filename.
         """
-        # Compared without case: Windows and macOS filesystems ignore it.
-        names_by_file = {}
-        for obj in objects_to_export:
-            base_name = resolve_export_base_name(obj.name, scene_props)
-            names_by_file.setdefault(base_name.casefold(), (base_name, []))[1].append(
-                obj.name
-            )
-
-        clashes = [
-            (base_name, names)
-            for base_name, names in names_by_file.values()
-            if len(names) > 1
-        ]
+        clashes = find_filename_clashes(objects_to_export, scene_props)
         if not clashes:
             return
 
@@ -3853,12 +4143,8 @@ class MESH_OT_batch_export(Operator):
 
         # Check for glTF batch mode - export all objects as single file
         # Only applies when we have multiple objects
-        is_batch_gltf = (
-            scene_props.mesh_export_format == "GLTF"
-            and scene_props.mesh_export_gltf_batch_mode == "COMBINE"
-            and len(objects_to_export) > 1
-            and not hierarchy_mode
-        )  # Batch mode incompatible with hierarchy export
+        # Combined glTF is incompatible with hierarchy export
+        is_batch_gltf = is_combined_gltf_export(scene_props, objects_to_export)
 
         # Every other mode writes one file (or file set) per object
         if not is_batch_gltf:
@@ -3982,6 +4268,88 @@ class MESH_OT_batch_export(Operator):
                 area.tag_redraw()
 
         return {"FINISHED"}
+
+
+class MESH_OT_export_preflight(Operator):
+    """Lists the files an export would write and any problems, without exporting"""
+
+    bl_idname = "mesh.export_preflight"
+    bl_label = "Check Export"
+    bl_options = {"REGISTER", "INTERNAL"}
+
+    MAX_LISTED = 8  # Lines shown per section before the rest is counted
+
+    _result = None
+
+    def invoke(self, context, event):
+        self._result = run_preflight_check(context, context.scene.mesh_exporter)
+        return context.window_manager.invoke_popup(self, width=460)
+
+    def execute(self, context):
+        """Report the outcome in the status bar (used when run without a popup)."""
+        result = run_preflight_check(context, context.scene.mesh_exporter)
+        for message in result.errors:
+            self.report({"ERROR"}, message)
+        for message in result.warnings:
+            self.report({"WARNING"}, message)
+        if not result.errors:
+            self.report(
+                {"INFO"},
+                f"Ready to export {len(result.files)} file(s), "
+                f"{len(result.warnings)} warning(s)",
+            )
+        return {"FINISHED"}
+
+    def _draw_messages(self, layout, title, messages, icon, alert=False):
+        if not messages:
+            return
+        box = layout.box()
+        box.alert = alert
+        col = box.column(align=True)
+        col.label(text=title, icon=icon)
+        for message in messages[: self.MAX_LISTED]:
+            # Popups do not wrap text, so long messages are split by hand.
+            for line in textwrap.wrap(message, width=70):
+                col.label(text=line)
+            col.separator(factor=0.5)
+        if len(messages) > self.MAX_LISTED:
+            col.label(text=f"... and {len(messages) - self.MAX_LISTED} more")
+
+    def draw(self, context):
+        layout = self.layout
+        result = self._result
+        if result is None:
+            return
+
+        if result.errors:
+            layout.label(text="This export cannot run yet", icon="CANCEL")
+        elif result.warnings:
+            layout.label(text="Ready to export, with warnings", icon="ERROR")
+        else:
+            layout.label(text="Ready to export", icon="CHECKMARK")
+
+        self._draw_messages(
+            layout, "Must be fixed", result.errors, "CANCEL", alert=True
+        )
+        self._draw_messages(layout, "Warnings", result.warnings, "ERROR")
+
+        if result.files:
+            box = layout.box()
+            col = box.column(align=True)
+            col.label(
+                text=f"{len(result.files)} file(s) from {len(result.objects)} object(s)",
+                icon="FILE",
+            )
+            if result.export_dir:
+                for line in textwrap.wrap(result.export_dir, width=70):
+                    col.label(text=line)
+                col.separator(factor=0.5)
+            for name in result.files[: self.MAX_LISTED]:
+                col.label(text=name, icon="DOT")
+            if len(result.files) > self.MAX_LISTED:
+                col.label(text=f"... and {len(result.files) - self.MAX_LISTED} more")
+
+        self._draw_messages(layout, "Notes", result.notes, "INFO")
 
 
 class OBJECT_OT_select_by_name(Operator):
@@ -4488,6 +4856,7 @@ class MESH_OT_reset_preset_to_default(Operator):
 # --- Registration (classes are registered by __init__.py) ---
 classes = (
     MESH_OT_batch_export,
+    MESH_OT_export_preflight,
     OBJECT_OT_select_by_name,
     MESH_OT_save_export_preset,
     MESH_OT_load_export_preset,

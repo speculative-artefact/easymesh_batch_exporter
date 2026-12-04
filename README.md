@@ -30,6 +30,7 @@ A streamlined Blender add-on designed for game development workflows. Batch expo
 * **Multi-Object Support:** Export meshes, curves, and metaballs simultaneously
 * **Automatic Conversion:** Curves and metaballs are converted to meshes during export
 * **Error Handling:** One failed object does not stop the batch; each failure is reported with its reason, and files that would overwrite each other are caught before anything is written
+* **Check Before Export:** A **Check Export** button lists the files that will be written and anything that would stop or degrade the export, without exporting
 * **Selection Preserved:** Your selection and active object are restored after every export
 * **Multiple Formats:** FBX, OBJ, glTF (binary/JSON), USD, and STL support
 
@@ -175,8 +176,12 @@ You can also find the add-on directly on [Blender Extensions](https://extensions
    * **Ratios:** Individual mesh decimation settings for each LOD level
    * Note: LOD0 = base mesh, LOD1-4 = progressively optimised versions
 
-4. **Export:** Click the "Export Objects" button (text changes based on selection type)
-5. **Monitor Progress:**
+4. **Check (Optional):** Click "Check Export" to see what will happen before anything is written:
+   * The files that will be created, and how many already exist and will be replaced
+   * Problems that stop the export: nothing exportable selected, an unusable export path, or two objects that would write the same file
+   * Warnings: modifiers that cannot be applied (shape keys, or a missing target object), meshes with no faces, and attachment points or collisions that a per-file LOD export leaves out
+5. **Export:** Click the "Export Objects" button (text changes based on selection type)
+6. **Monitor Progress:**
    * Real-time progress in Blender's status bar
    * Status messages reported in Blender's info area, including the reason for any object that could not be exported
 
