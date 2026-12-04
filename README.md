@@ -129,7 +129,7 @@ You can also find the add-on directly on [Blender Extensions](https://extensions
 
    **Basic Settings**
 
-   * **Export Path:** Choose the directory where files will be saved
+   * **Export Path:** Choose the directory where files will be saved. The default (`//exported_meshes/`) is relative to the .blend file, so save the file first or choose an absolute path; the export is refused otherwise
    * **Presets:** Pick Godot, Unity, Unreal or one of your own presets to load a complete set of settings, including the format
      * **Save As:** Store the current settings as a new preset
      * **Save:** Update the selected preset with the current settings
@@ -179,7 +179,7 @@ You can also find the add-on directly on [Blender Extensions](https://extensions
 4. **Check (Optional):** Click "Check Export" to see what will happen before anything is written:
    * The files that will be created, and how many already exist and will be replaced
    * Problems that stop the export: nothing exportable selected, an unusable export path, or two objects that would write the same file
-   * Warnings: modifiers that cannot be applied (shape keys, or a missing target object), meshes with no faces, and attachment points or collisions that a per-file LOD export leaves out
+   * Warnings: modifiers that cannot be applied (shape keys, or a missing target object), meshes with no faces, attachment points, slots or collisions that a per-file LOD export leaves out, and selected collision meshes that will not be exported
 5. **Export:** Click the "Export Objects" button (text changes based on selection type)
 6. **Monitor Progress:**
    * Real-time progress in Blender's status bar

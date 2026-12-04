@@ -2625,6 +2625,18 @@ MODIFIER_REQUIRED_TARGETS = {
 }
 
 
+# Modifiers that leave the geometry alone, which Blender still applies to a
+# mesh with shape keys.
+NON_GEOMETRY_MODIFIERS = frozenset({
+    "DATA_TRANSFER",
+    "UV_PROJECT",
+    "UV_WARP",
+    "VERTEX_WEIGHT_EDIT",
+    "VERTEX_WEIGHT_MIX",
+    "VERTEX_WEIGHT_PROXIMITY",
+})
+
+
 UNSAVED_RELATIVE_PATH_MESSAGE = (
     "The export path is relative to the .blend file, which has not been "
     "saved yet. Save the file or choose an absolute path."
@@ -2647,10 +2659,12 @@ def get_exportable_objects(context, scene_props):
     if not scene_props.mesh_export_include_collisions:
         return selected, len(selected)
 
+    # A child is only left out when its parent is being exported too:
+    # otherwise there is no file for it to ride along in.
     objects = []
     for obj in selected:
         parent = obj.parent
-        if parent is not None and any(
+        if parent is not None and parent in selected and any(
             child == obj for child, _ in get_collision_meshes(parent, scene_props)
         ):
             continue
@@ -2749,7 +2763,9 @@ def check_export_path(scene_props):
     if raw_path.startswith("//") and not bpy.data.is_saved:
         return None, UNSAVED_RELATIVE_PATH_MESSAGE, False
 
-    path = bpy.path.abspath(raw_path)
+    # A path with no "//" prefix and no root is taken from the working
+    # directory, as os.makedirs does on export.
+    path = os.path.abspath(bpy.path.abspath(raw_path))
     if os.path.isdir(path):
         if not os.access(path, os.W_OK):
             return path, f"Export directory is not writable: {path}", False
@@ -2786,11 +2802,12 @@ def find_unappliable_modifiers(obj, modifier_mode):
     if not modifiers:
         return []
 
-    if obj.data.shape_keys is not None:
-        return [(mod.name, "the mesh has shape keys") for mod in modifiers]
-
+    has_shape_keys = obj.data.shape_keys is not None
     problems = []
     for mod in modifiers:
+        if has_shape_keys and mod.type not in NON_GEOMETRY_MODIFIERS:
+            problems.append((mod.name, "the mesh has shape keys"))
+            continue
         target = MODIFIER_REQUIRED_TARGETS.get(mod.type)
         if mod.type == "BOOLEAN" and mod.operand_type == "OBJECT":
             target = "object"
@@ -2846,11 +2863,6 @@ def run_preflight_check(context, scene_props) -> PreflightResult:
             "Only collision meshes were selected. Select their parent "
             "render mesh (or disable 'Include Collision Meshes')."
         )
-    elif selected_count > len(result.objects):
-        result.notes.append(
-            f"{selected_count - len(result.objects)} selected collision "
-            "mesh(es) will be exported inside their parent's file."
-        )
 
     skipped = [
         obj.name
@@ -2904,6 +2916,39 @@ def run_preflight_check(context, scene_props) -> PreflightResult:
         and not combined
         and not is_lod_hierarchy_export(scene_props)
     )
+
+    # Selected collision children get no file of their own. They are only
+    # exported at all when their parent is, in a mode that attaches children.
+    if objects:
+        children_attached = keeps_hierarchy and not per_file_lods
+        dropped = [
+            obj
+            for obj in context.selected_objects
+            if obj.type in EXPORTABLE_TYPES and obj not in objects
+        ]
+        carried = [
+            obj.name
+            for obj in dropped
+            if children_attached and obj.parent in objects
+        ]
+        lost = [obj.name for obj in dropped if obj.name not in carried]
+        if carried:
+            result.notes.append(
+                f"{len(carried)} selected collision mesh(es) will be exported "
+                "inside their parent's file."
+            )
+        if lost:
+            if not keeps_hierarchy:
+                reason = "this format does not include collision meshes"
+            elif per_file_lods:
+                reason = "per-file LOD exports leave collision meshes out"
+            else:
+                reason = "their parent is not being exported"
+            result.warnings.append(
+                f"{len(lost)} selected collision mesh(es) will not be exported "
+                f"({_name_list(lost)}): {reason}."
+            )
+
     left_out_of_lods = []
     for obj in objects:
         if obj.type == "MESH" and len(obj.data.polygons) == 0 and not obj.modifiers:
@@ -2924,12 +2969,16 @@ def run_preflight_check(context, scene_props) -> PreflightResult:
         if per_file_lods and keeps_hierarchy and (
             get_attachment_empties(obj, scene_props)
             or get_collision_meshes(obj, scene_props)
+            or (
+                scene_props.mesh_export_create_slots
+                and any(child.type in EXPORTABLE_TYPES for child in obj.children)
+            )
         ):
             left_out_of_lods.append(obj.name)
 
     if left_out_of_lods:
         result.warnings.append(
-            "Attachment points and collision meshes are not included in "
+            "Attachment points, slots and collision meshes are not included in "
             f"per-file LOD exports ({_name_list(left_out_of_lods)}). Use "
             "'Export as Hierarchy' or turn LODs off to include them."
         )
@@ -3571,21 +3620,11 @@ class MESH_OT_batch_export(Operator):
         """Show batch name selection dialog if in batch mode with multiple objects."""
         scene_props = context.scene.mesh_exporter
 
-        # Get objects to export
-        objects_to_export = [
-            obj
-            for obj in context.selected_objects
-            if obj.type in ["MESH", "CURVE", "META"]
-        ]
+        # The same list and test as execute, so the dialog only appears for
+        # an export that really is combined
+        objects_to_export, _ = get_exportable_objects(context, scene_props)
 
-        # Check if we're in batch glTF mode with multiple objects
-        is_batch_mode = (
-            scene_props.mesh_export_format == "GLTF"
-            and scene_props.mesh_export_gltf_batch_mode == "COMBINE"
-            and len(objects_to_export) > 1
-        )
-
-        if is_batch_mode:
+        if is_combined_gltf_export(scene_props, objects_to_export):
             # Pre-fill batch name with detected default
             self.batch_name = detect_batch_default_name(objects_to_export)
 
@@ -3625,11 +3664,7 @@ class MESH_OT_batch_export(Operator):
         if self.batch_name.strip():
             layout.separator()
             preview_box = layout.box()
-            objects_to_export = [
-                obj
-                for obj in context.selected_objects
-                if obj.type in ["MESH", "CURVE", "META"]
-            ]
+            objects_to_export, _ = get_exportable_objects(context, scene_props)
             preview_name = batch_export_preview_filename(
                 objects_to_export, scene_props, self.batch_name
             )
@@ -3668,7 +3703,7 @@ class MESH_OT_batch_export(Operator):
         if raw_path.startswith("//") and not bpy.data.is_saved:
             raise ValidationError(UNSAVED_RELATIVE_PATH_MESSAGE)
 
-        export_base_path = bpy.path.abspath(scene_props.mesh_export_path)
+        export_base_path = bpy.path.abspath(raw_path)
 
         # Check if path exists or can be created
         if not os.path.isdir(export_base_path):

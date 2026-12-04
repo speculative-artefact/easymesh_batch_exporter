@@ -65,6 +65,7 @@ the file is written. The shared pieces are:
 `MESH_OT_batch_export.execute` does the following:
 
 1. `_validate_export_setup`: checks the path and selection. Recognised collision children
+   whose parent is also selected
    are dropped from the list (`get_exportable_objects`) so they are never exported on
    their own.
 2. `_check_filename_clashes`: cancels before writing anything if two objects would
